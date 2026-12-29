@@ -1,0 +1,6 @@
+{
+  "name": "HumanForge 3D",
+  "description": "Dark-mode 3D studio for reconstructing photorealistic human head busts from multi-angle portraits with GNM parametric fitting, GLR landmark overlays, chroma-key masking, and interactive Mesh2Hair grooming.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
