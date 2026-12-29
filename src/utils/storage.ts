@@ -1,7 +1,8 @@
-import type { AppSettings, HistoryCharacter } from '../types/studio';
+import type { AppSettings, HistoryCharacter, KaggleAccount, KaggleAccountStatus } from '../types/studio';
 import { DEFAULT_APP_SETTINGS, normalizeBackendUrl } from './studioLogic';
 
 const SETTINGS_KEY = 'humanforge3d.settings.v1';
+const KAGGLE_ACCOUNTS_KEY = 'humanforge3d.kaggleAccounts.v1';
 const HISTORY_KEY = 'humanforge3d.history.v1';
 const MAX_HISTORY_ITEMS = 12;
 
@@ -12,9 +13,12 @@ export function loadSettings(): AppSettings {
     const parsed = JSON.parse(raw) as Partial<AppSettings>;
     const cleanUrl =
       typeof parsed.backendUrl === 'string' ? normalizeBackendUrl(parsed.backendUrl) : '';
+    const cleanWorkerUrl =
+      typeof parsed.workerUrl === 'string' ? normalizeBackendUrl(parsed.workerUrl) : '';
     return {
       mode: parsed.mode === 'backend' && cleanUrl ? 'backend' : 'standalone',
       backendUrl: cleanUrl,
+      workerUrl: cleanWorkerUrl,
     };
   } catch {
     return { ...DEFAULT_APP_SETTINGS };
@@ -24,11 +28,61 @@ export function loadSettings(): AppSettings {
 export function saveSettings(settings: AppSettings): void {
   try {
     const cleanUrl = normalizeBackendUrl(settings.backendUrl);
+    const cleanWorkerUrl = normalizeBackendUrl(settings.workerUrl ?? '');
     const normalized: AppSettings = {
       mode: settings.mode === 'backend' && cleanUrl ? 'backend' : 'standalone',
       backendUrl: cleanUrl,
+      workerUrl: cleanWorkerUrl,
     };
     window.localStorage.setItem(SETTINGS_KEY, JSON.stringify(normalized));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+const VALID_KAGGLE_STATUSES = new Set<KaggleAccountStatus>([
+  'ready',
+  'booting',
+  'active',
+  'quota_hit',
+]);
+
+export function loadKaggleAccounts(): KaggleAccount[] {
+  try {
+    const raw = window.localStorage.getItem(KAGGLE_ACCOUNTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is Partial<KaggleAccount> =>
+          Boolean(item) &&
+          typeof item === 'object' &&
+          typeof (item as KaggleAccount).id === 'string' &&
+          typeof (item as KaggleAccount).username === 'string' &&
+          typeof (item as KaggleAccount).apiKey === 'string',
+      )
+      .map((item) => {
+        const status =
+          item.status && VALID_KAGGLE_STATUSES.has(item.status) ? item.status : 'ready';
+        // Never restore stale 'booting' across page reloads
+        const hydratedStatus: KaggleAccountStatus = status === 'booting' ? 'ready' : status;
+        return {
+          id: item.id!,
+          username: item.username!.trim(),
+          apiKey: item.apiKey!,
+          status: hydratedStatus,
+          addedAt: typeof item.addedAt === 'string' ? item.addedAt : new Date().toISOString(),
+        };
+      });
+  } catch {
+    return [];
+  }
+}
+
+export function saveKaggleAccounts(accounts: KaggleAccount[]): void {
+  try {
+    window.localStorage.setItem(KAGGLE_ACCOUNTS_KEY, JSON.stringify(accounts));
   } catch {
     // ignore storage quota errors
   }

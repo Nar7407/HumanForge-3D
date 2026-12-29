@@ -1,5 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { History, Settings, Download, X, AlertTriangle, CheckCircle2 } from 'lucide-react';
+import {
+  History,
+  Settings,
+  Download,
+  X,
+  AlertTriangle,
+  CheckCircle2,
+  Zap,
+  Loader2,
+  RefreshCw,
+} from 'lucide-react';
 import { PhotoUploadPanel } from './components/PhotoUploadPanel';
 import { Viewport3D, type Viewport3DHandle } from './components/Viewport3D';
 import { GroomingPanel } from './components/GroomingPanel';
@@ -10,12 +20,15 @@ import type {
   BrushMode,
   ExpressionState,
   GenerationSettings,
+  GpuConnectionState,
   GroomingConfig,
   HistoryCharacter,
+  KaggleAccount,
   LightingPreset,
   LoadedGlbInfo,
   PhotoSlots,
   PipelineStageState,
+  ToastMessage,
   ViewMode,
   ViewportStats,
 } from './types/studio';
@@ -29,17 +42,68 @@ import {
   formatBytes,
   isValidGlbBuffer,
   parseErrorDetail,
+  parseHealthResponse,
   validateBackendUrl,
 } from './utils/studioLogic';
-import { loadHistory, loadSettings, saveHistory, saveSettings } from './utils/storage';
+import {
+  createSessionId,
+  formatElapsedTime,
+  isTunnelFailureStatus,
+  parseWorkerStartResponse,
+  parseWorkerStatusResponse,
+  pickNextAvailableAccount,
+  updateAccountStatus,
+  validateWorkerUrl,
+} from './utils/kagglePool';
+import {
+  loadHistory,
+  loadKaggleAccounts,
+  loadSettings,
+  saveHistory,
+  saveKaggleAccounts,
+  saveSettings,
+} from './utils/storage';
 import { sampleHairColorFromPhoto } from './utils/sampleColor';
 import type { FaceAnalysisResult } from './utils/faceFitMath';
+
+const POLL_INTERVAL_MS = 4_000;
+const MAX_BOOT_DURATION_MS = 4 * 60 * 1_000; // 4 minutes
 
 export default function App() {
   const viewportRef = useRef<Viewport3DHandle | null>(null);
   const runIdRef = useRef(0);
+  const gpuRunIdRef = useRef(0);
+  const gpuAbortRef = useRef<AbortController | null>(null);
 
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
+  const settingsRef = useRef<AppSettings>(settings);
+  settingsRef.current = settings;
+
+  const [kaggleAccounts, setKaggleAccounts] = useState<KaggleAccount[]>(() => loadKaggleAccounts());
+  const accountsRef = useRef<KaggleAccount[]>(kaggleAccounts);
+  accountsRef.current = kaggleAccounts;
+
+  const [gpuState, setGpuState] = useState<GpuConnectionState>(() => {
+    const initialAccounts = loadKaggleAccounts();
+    const initialSettings = loadSettings();
+    const active = initialAccounts.find((a) => a.status === 'active');
+    if (initialSettings.mode === 'backend' && initialSettings.backendUrl && active) {
+      return {
+        phase: 'live',
+        accountId: active.id,
+        username: active.username,
+        elapsedSec: 0,
+      };
+    }
+    return {
+      phase: 'offline',
+      accountId: null,
+      username: null,
+      elapsedSec: 0,
+    };
+  });
+
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [history, setHistory] = useState<HistoryCharacter[]>(() => loadHistory());
 
   const [photos, setPhotos] = useState<PhotoSlots>({
@@ -78,7 +142,12 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [isExporting, setIsExporting] = useState<string | null>(null);
-  const [banner, setBanner] = useState<{ type: 'error' | 'info'; message: string } | null>(null);
+  const [banner, setBanner] = useState<{
+    type: 'error' | 'info';
+    message: string;
+    actionLabel?: string;
+    onAction?: () => void;
+  } | null>(null);
 
   // Clean up object URLs on unmount or replace
   useEffect(() => {
@@ -87,12 +156,60 @@ export default function App() {
     };
   }, [customGlb]);
 
-  const showError = useCallback((message: string) => {
-    setBanner({ type: 'error', message });
+  // Abort any background GPU polling on unmount
+  useEffect(() => {
+    return () => {
+      gpuRunIdRef.current += 1;
+      gpuAbortRef.current?.abort();
+    };
   }, []);
+
+  // Live elapsed timer while booting a Kaggle GPU backend
+  useEffect(() => {
+    if (gpuState.phase !== 'booting') return;
+    const interval = window.setInterval(() => {
+      setGpuState((prev) =>
+        prev.phase === 'booting' ? { ...prev, elapsedSec: prev.elapsedSec + 1 } : prev,
+      );
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, [gpuState.phase]);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const pushToast = useCallback(
+    (type: ToastMessage['type'], message: string, durationMs = 5000) => {
+      const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      setToasts((prev) => [...prev.slice(-3), { id, type, message }]);
+      window.setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, durationMs);
+    },
+    [],
+  );
+
+  const showError = useCallback(
+    (message: string, action?: { label: string; onClick: () => void }) => {
+      setBanner({
+        type: 'error',
+        message,
+        actionLabel: action?.label,
+        onAction: action?.onClick,
+      });
+    },
+    [],
+  );
 
   const showInfo = useCallback((message: string) => {
     setBanner({ type: 'info', message });
+  }, []);
+
+  const commitKaggleAccounts = useCallback((next: KaggleAccount[]) => {
+    accountsRef.current = next;
+    setKaggleAccounts(next);
+    saveKaggleAccounts(next);
   }, []);
 
   const handlePhotoChange = (slot: keyof PhotoSlots, dataUrl: string | null) => {
@@ -132,13 +249,315 @@ export default function App() {
 
   const handleSaveSettings = (next: AppSettings) => {
     setSettings(next);
+    settingsRef.current = next;
     saveSettings(next);
+    if (next.mode === 'standalone') {
+      setGpuState((prev) =>
+        prev.phase === 'live' ? { phase: 'offline', accountId: null, username: null, elapsedSec: 0 } : prev,
+      );
+    }
     showInfo(
       next.mode === 'backend'
         ? `Switched to Live Backend Mode (${next.backendUrl}).`
         : 'Switched to Standalone Preview Mode.',
     );
   };
+
+  const sleepWithAbort = (ms: number, signal: AbortSignal): Promise<boolean> =>
+    new Promise((resolve) => {
+      if (signal.aborted) {
+        resolve(false);
+        return;
+      }
+      const onAbort = () => {
+        window.clearTimeout(timer);
+        resolve(false);
+      };
+      const timer = window.setTimeout(() => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(true);
+      }, ms);
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+
+  const checkHealthEndpoint = async (
+    baseUrl: string,
+    parentSignal: AbortSignal,
+  ): Promise<boolean> => {
+    const controller = new AbortController();
+    const onParentAbort = () => controller.abort();
+    parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    const timer = window.setTimeout(() => controller.abort(), 10_000);
+    try {
+      const res = await fetch(`${baseUrl}/health`, {
+        method: 'GET',
+        signal: controller.signal,
+      });
+      const text = await res.text();
+      let body: unknown = null;
+      if (text.trim()) {
+        try {
+          body = JSON.parse(text);
+        } catch {
+          body = null;
+        }
+      }
+      return parseHealthResponse(res.status, body).ok;
+    } catch {
+      return false;
+    } finally {
+      window.clearTimeout(timer);
+      parentSignal.removeEventListener('abort', onParentAbort);
+    }
+  };
+
+  const handleRunGpuBackend = useCallback(
+    async (options?: { excludeIds?: string[]; markCurrentQuota?: boolean }) => {
+      const currentWorker = settingsRef.current.workerUrl;
+      const workerCheck = validateWorkerUrl(currentWorker);
+      if (!workerCheck.valid) {
+        setSettingsOpen(true);
+        showError(
+          workerCheck.error ??
+            'Configure your Cloudflare Bridge Worker URL in Settings before launching a GPU backend.',
+        );
+        return;
+      }
+
+      if (accountsRef.current.length === 0) {
+        setSettingsOpen(true);
+        showError('Add at least one Kaggle account in Settings to launch the GPU backend.');
+        return;
+      }
+
+      if (options?.markCurrentQuota && gpuState.accountId) {
+        commitKaggleAccounts(
+          updateAccountStatus(accountsRef.current, gpuState.accountId, 'quota_hit'),
+        );
+      }
+
+      const excludeSet = new Set<string>(options?.excludeIds ?? []);
+      const firstCandidate = pickNextAvailableAccount(accountsRef.current, excludeSet);
+      if (!firstCandidate) {
+        const hasAnyOther = accountsRef.current.some((a) => !excludeSet.has(a.id));
+        if (!hasAnyOther && options?.excludeIds?.length) {
+          pushToast('warning', 'Add another Kaggle account in Settings to switch.');
+          return;
+        }
+        showError(
+          'All Kaggle accounts are marked Quota Hit. Reset status or add another account in Settings.',
+        );
+        return;
+      }
+
+      // Cancel any previous boot attempt cleanly
+      gpuAbortRef.current?.abort();
+      const abortController = new AbortController();
+      gpuAbortRef.current = abortController;
+      const runToken = ++gpuRunIdRef.current;
+
+      setBanner(null);
+      const attempted = new Set<string>(excludeSet);
+
+      try {
+        while (gpuRunIdRef.current === runToken && !abortController.signal.aborted) {
+          const account = pickNextAvailableAccount(accountsRef.current, attempted);
+          if (!account) {
+            setGpuState({
+              phase: 'offline',
+              accountId: null,
+              username: null,
+              elapsedSec: 0,
+            });
+            showError(
+              'All available Kaggle accounts hit quota or failed to start. Add another account or reset status in Settings.',
+            );
+            return;
+          }
+
+          attempted.add(account.id);
+          const sessionId = createSessionId();
+
+          // Mark account booting immediately and start ticking timer
+          commitKaggleAccounts(updateAccountStatus(accountsRef.current, account.id, 'booting'));
+          setGpuState({
+            phase: 'booting',
+            accountId: account.id,
+            username: account.username,
+            elapsedSec: 0,
+          });
+
+          const startController = new AbortController();
+          const onParentAbortStart = () => startController.abort();
+          abortController.signal.addEventListener('abort', onParentAbortStart, { once: true });
+          const startTimer = window.setTimeout(() => startController.abort(), 20_000);
+
+          let startOk = false;
+          let startReason = '';
+          try {
+            const startRes = await fetch(`${workerCheck.normalized}/start`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                username: account.username,
+                key: account.apiKey,
+                sessionId,
+              }),
+              signal: startController.signal,
+            });
+            let body: unknown = null;
+            const text = await startRes.text();
+            if (text.trim()) {
+              try {
+                body = JSON.parse(text);
+              } catch {
+                body = null;
+              }
+            }
+            const parsedStart = parseWorkerStartResponse(startRes.status, body);
+            startOk = parsedStart.ok;
+            startReason = parsedStart.error ?? 'Failed to start notebook.';
+          } catch (startErr) {
+            if (abortController.signal.aborted || gpuRunIdRef.current !== runToken) return;
+            startOk = false;
+            startReason =
+              startErr instanceof DOMException && startErr.name === 'AbortError'
+                ? 'Bridge worker /start timed out.'
+                : 'Could not reach Bridge Worker /start endpoint.';
+          } finally {
+            window.clearTimeout(startTimer);
+            abortController.signal.removeEventListener('abort', onParentAbortStart);
+          }
+
+          if (gpuRunIdRef.current !== runToken || abortController.signal.aborted) return;
+
+          if (!startOk) {
+            commitKaggleAccounts(updateAccountStatus(accountsRef.current, account.id, 'quota_hit'));
+            const fallback = pickNextAvailableAccount(accountsRef.current, attempted);
+            if (fallback) {
+              pushToast(
+                'warning',
+                `Account @${account.username} hit limit — failing over to @${fallback.username}...`,
+              );
+              continue;
+            }
+            setGpuState({ phase: 'offline', accountId: null, username: null, elapsedSec: 0 });
+            showError(`Account @${account.username} failed: ${startReason}`);
+            return;
+          }
+
+          // Poll GET {workerUrl}/status?sessionId={sessionId} every 4 seconds up to 4 minutes
+          const deadline = Date.now() + MAX_BOOT_DURATION_MS;
+          let connected = false;
+          let failedAccountReason = '';
+
+          while (
+            Date.now() < deadline &&
+            gpuRunIdRef.current === runToken &&
+            !abortController.signal.aborted
+          ) {
+            const pollWaitOk = await sleepWithAbort(POLL_INTERVAL_MS, abortController.signal);
+            if (!pollWaitOk || gpuRunIdRef.current !== runToken) return;
+
+            try {
+              const statusRes = await fetch(
+                `${workerCheck.normalized}/status?sessionId=${encodeURIComponent(sessionId)}`,
+                { method: 'GET', signal: abortController.signal },
+              );
+              let statusBody: unknown = null;
+              const statusText = await statusRes.text();
+              if (statusText.trim()) {
+                try {
+                  statusBody = JSON.parse(statusText);
+                } catch {
+                  statusBody = null;
+                }
+              }
+              const parsedStatus = parseWorkerStatusResponse(statusRes.status, statusBody);
+              if (parsedStatus.quotaHit) {
+                failedAccountReason = parsedStatus.error ?? 'Account hit quota during boot.';
+                break;
+              }
+              if (parsedStatus.ready && parsedStatus.tunnelUrl) {
+                const healthy = await checkHealthEndpoint(
+                  parsedStatus.tunnelUrl,
+                  abortController.signal,
+                );
+                if (gpuRunIdRef.current !== runToken || abortController.signal.aborted) return;
+                if (healthy) {
+                  const nextSettings: AppSettings = {
+                    ...settingsRef.current,
+                    mode: 'backend',
+                    backendUrl: parsedStatus.tunnelUrl,
+                  };
+                  setSettings(nextSettings);
+                  settingsRef.current = nextSettings;
+                  saveSettings(nextSettings);
+                  commitKaggleAccounts(
+                    updateAccountStatus(accountsRef.current, account.id, 'active'),
+                  );
+                  setGpuState({
+                    phase: 'live',
+                    accountId: account.id,
+                    username: account.username,
+                    elapsedSec: 0,
+                  });
+                  pushToast('success', 'GNM + GLR GPU Backend Connected!');
+                  setBanner(null);
+                  connected = true;
+                  return;
+                }
+              }
+            } catch {
+              if (abortController.signal.aborted || gpuRunIdRef.current !== runToken) return;
+              // Transient network glitch during boot — keep polling until deadline
+            }
+          }
+
+          if (connected || gpuRunIdRef.current !== runToken || abortController.signal.aborted) return;
+
+          // Timed out or quota hit during polling — mark account Quota Hit and fail over
+          commitKaggleAccounts(updateAccountStatus(accountsRef.current, account.id, 'quota_hit'));
+          const nextFallback = pickNextAvailableAccount(accountsRef.current, attempted);
+          if (nextFallback) {
+            pushToast(
+              'warning',
+              `Account @${account.username} ${
+                failedAccountReason ? 'hit limit' : 'timed out'
+              } — failing over to @${nextFallback.username}...`,
+            );
+            continue;
+          }
+          setGpuState({ phase: 'offline', accountId: null, username: null, elapsedSec: 0 });
+          showError(
+            failedAccountReason
+              ? `Account @${account.username} failed: ${failedAccountReason}`
+              : `Account @${account.username} timed out waiting for the tunnel after 4 minutes.`,
+          );
+          return;
+        }
+      } catch {
+        if (gpuRunIdRef.current === runToken && !abortController.signal.aborted) {
+          setGpuState({ phase: 'offline', accountId: null, username: null, elapsedSec: 0 });
+          showError('Could not launch Kaggle GPU backend. Check Bridge Worker URL and retry.');
+        }
+      }
+    },
+    [commitKaggleAccounts, gpuState.accountId, pushToast, showError],
+  );
+
+  const handleSwitchAccount = useCallback(() => {
+    const excludeIds = gpuState.accountId ? [gpuState.accountId] : undefined;
+    const other = pickNextAvailableAccount(
+      accountsRef.current,
+      excludeIds ? new Set(excludeIds) : undefined,
+    );
+    if (!other) {
+      pushToast('warning', 'No other Ready Kaggle account available. Add one in Settings.');
+      return;
+    }
+    void handleRunGpuBackend({ excludeIds, markCurrentQuota: false });
+  }, [gpuState.accountId, handleRunGpuBackend, pushToast]);
 
   const animateStage = async (
     id: PipelineStageState['id'],
@@ -211,7 +630,10 @@ export default function App() {
 
           if (!res.ok) {
             const errorText = await res.text();
-            throw new Error(parseErrorDetail(res.status, errorText));
+            const parsedDetail = parseErrorDetail(res.status, errorText);
+            const tunnelErr = new Error(parsedDetail) as Error & { isTunnelError?: boolean };
+            tunnelErr.isTunnelError = isTunnelFailureStatus(res.status);
+            throw tunnelErr;
           }
 
           const arrayBuffer = await res.arrayBuffer();
@@ -235,15 +657,29 @@ export default function App() {
           );
           return;
         } catch (backendErr) {
-          if (backendErr instanceof DOMException && backendErr.name === 'AbortError') {
-            throw new Error(
+          const isTimeout =
+            backendErr instanceof DOMException && backendErr.name === 'AbortError';
+          const isNetErr = backendErr instanceof TypeError;
+          const isTunnelStatusErr = Boolean(
+            backendErr instanceof Error &&
+              (backendErr as Error & { isTunnelError?: boolean }).isTunnelError,
+          );
+          if (isTimeout) {
+            const err = new Error(
               'Reconstruction timed out after 90 seconds. Check GPU worker status and retry.',
-            );
+            ) as Error & { isTunnelError?: boolean };
+            err.isTunnelError = true;
+            throw err;
           }
-          if (backendErr instanceof TypeError) {
-            throw new Error(
-              'Could not reach backend API (CORS blocked or Cloudflare Tunnel offline). Check Settings and try again.',
-            );
+          if (isNetErr) {
+            const err = new Error(
+              'Could not reach backend API (Kaggle session expired, CORS blocked, or Cloudflare Tunnel offline).',
+            ) as Error & { isTunnelError?: boolean };
+            err.isTunnelError = true;
+            throw err;
+          }
+          if (isTunnelStatusErr) {
+            throw backendErr;
           }
           throw backendErr;
         } finally {
@@ -272,10 +708,35 @@ export default function App() {
         err instanceof Error
           ? err.message
           : 'Reconstruction request failed. Check Settings or use Standalone Preview Mode.';
+      const shouldOfferReconnect =
+        settings.mode === 'backend' &&
+        Boolean(err instanceof Error && (err as Error & { isTunnelError?: boolean }).isTunnelError);
       setStages((prev) =>
         prev.map((s) => (s.status === 'running' ? { ...s, status: 'error' } : s)),
       );
-      showError(message);
+      if (shouldOfferReconnect) {
+        setToasts((prev) => prev.filter((t) => t.type !== 'success'));
+        setGpuState((prev) =>
+          prev.phase === 'live' ? { phase: 'offline', accountId: prev.accountId, username: prev.username, elapsedSec: 0 } : prev,
+        );
+        showError(message, {
+          label: 'Reconnect / Switch Account',
+          onClick: () => {
+            const activeId = gpuState.accountId;
+            const hasAnother = pickNextAvailableAccount(
+              accountsRef.current,
+              activeId ? new Set([activeId]) : undefined,
+            );
+            void handleRunGpuBackend(
+              hasAnother && activeId
+                ? { excludeIds: [activeId], markCurrentQuota: true }
+                : undefined,
+            );
+          },
+        });
+      } else {
+        showError(message);
+      }
     } finally {
       if (runIdRef.current === token) {
         setLiveProgressText(null);
@@ -360,14 +821,74 @@ export default function App() {
   return (
     <div className="min-h-screen lg:h-screen flex flex-col bg-[#0B0D12] text-[#E6E9EF] lg:overflow-hidden">
       {/* Studio Top Bar — clean single row, responsive at 390px */}
-      <header className="h-12 shrink-0 flex items-center justify-between gap-2 sm:gap-6 px-3 sm:px-4 bg-[#0D1016] border-b border-[#1F2430]">
+      <header className="h-12 shrink-0 flex items-center justify-between gap-2 sm:gap-4 px-3 sm:px-4 bg-[#0D1016] border-b border-[#1F2430]">
         <div className="flex items-center gap-2 min-w-0 shrink-0">
           <span className="text-sm font-bold tracking-tight text-slate-100 whitespace-nowrap shrink-0">
             HumanForge 3D
           </span>
         </div>
 
-        <nav className="flex items-center gap-2 sm:gap-4 text-xs font-medium text-slate-400">
+        <nav className="flex items-center gap-1.5 sm:gap-2.5 text-xs font-medium text-slate-400 min-w-0">
+          <button
+            type="button"
+            disabled={gpuState.phase === 'booting'}
+            onClick={() => void handleRunGpuBackend()}
+            data-testid="run-gpu-backend-btn"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-65 disabled:cursor-not-allowed"
+          >
+            {gpuState.phase === 'booting' ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+            ) : (
+              <Zap className="w-3.5 h-3.5" aria-hidden="true" />
+            )}
+            <span className="hidden sm:inline">Run GPU Backend</span>
+            <span className="sm:hidden">Run GPU</span>
+          </button>
+
+          {/* Compact Desktop GPU Status Pill */}
+          <div
+            data-testid="gpu-status-pill"
+            className={`hidden md:flex items-center gap-2 px-2.5 py-1 rounded-md border text-[11px] whitespace-nowrap shrink-0 ${
+              gpuState.phase === 'live'
+                ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-300'
+                : gpuState.phase === 'booting'
+                  ? 'bg-cyan-500/10 border-cyan-500/35 text-cyan-200'
+                  : 'bg-[#12161f] border-[#1F2430] text-slate-400'
+            }`}
+          >
+            <span
+              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                gpuState.phase === 'live'
+                  ? 'bg-emerald-400'
+                  : gpuState.phase === 'booting'
+                    ? 'bg-cyan-400 animate-pulse'
+                    : 'bg-slate-500'
+              }`}
+              aria-hidden="true"
+            />
+            {gpuState.phase === 'live' ? (
+              <>
+                <span className="font-medium">
+                  Live GPU (@{gpuState.username ?? 'backend'})
+                </span>
+                <button
+                  type="button"
+                  onClick={handleSwitchAccount}
+                  className="ml-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-[10px] font-semibold text-emerald-200 cursor-pointer"
+                >
+                  <RefreshCw className="w-2.5 h-2.5" aria-hidden="true" />
+                  <span>Switch Account</span>
+                </button>
+              </>
+            ) : gpuState.phase === 'booting' ? (
+              <span className="font-mono tabular-nums">
+                Booting on @{gpuState.username}... ({formatElapsedTime(gpuState.elapsedSec)})
+              </span>
+            ) : (
+              <span>Offline (Preview Mode)</span>
+            )}
+          </div>
+
           <button
             type="button"
             onClick={() => setHistoryOpen(true)}
@@ -375,7 +896,7 @@ export default function App() {
             className="flex items-center gap-1.5 px-2 py-1.5 rounded-md hover:bg-[#171c26] hover:text-slate-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <History className="w-3.5 h-3.5" aria-hidden="true" />
-            <span className="hidden sm:inline">History</span>
+            <span className="hidden lg:inline">History</span>
             {history.length > 0 && (
               <span className="font-mono text-[10px] text-cyan-400 tabular-nums">
                 ({history.length})
@@ -389,7 +910,7 @@ export default function App() {
             className="flex items-center gap-1.5 px-2 py-1.5 rounded-md hover:bg-[#171c26] hover:text-slate-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Settings className="w-3.5 h-3.5" aria-hidden="true" />
-            <span className="hidden sm:inline">Settings</span>
+            <span className="hidden lg:inline">Settings</span>
           </button>
         </nav>
 
@@ -406,32 +927,83 @@ export default function App() {
         </div>
       </header>
 
+      {/* Mobile compact GPU status strip */}
+      <div className="md:hidden shrink-0 flex items-center justify-between gap-2 px-3 py-1.5 bg-[#0B0E14] border-b border-[#1F2430] text-[11px]">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <span
+            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+              gpuState.phase === 'live'
+                ? 'bg-emerald-400'
+                : gpuState.phase === 'booting'
+                  ? 'bg-cyan-400 animate-pulse'
+                  : 'bg-slate-500'
+            }`}
+            aria-hidden="true"
+          />
+          <span
+            className={`truncate ${
+              gpuState.phase === 'live'
+                ? 'text-emerald-300 font-medium'
+                : gpuState.phase === 'booting'
+                  ? 'text-cyan-200 font-mono tabular-nums'
+                  : 'text-slate-400'
+            }`}
+          >
+            {gpuState.phase === 'live'
+              ? `Live GPU (@${gpuState.username ?? 'backend'})`
+              : gpuState.phase === 'booting'
+                ? `Booting on @${gpuState.username}... (${formatElapsedTime(gpuState.elapsedSec)})`
+                : 'Offline (Preview Mode)'}
+          </span>
+        </div>
+        {gpuState.phase === 'live' && (
+          <button
+            type="button"
+            onClick={handleSwitchAccount}
+            className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-[10px] font-semibold text-emerald-200 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            Switch Account
+          </button>
+        )}
+      </div>
+
       {/* Non-blocking status / error banner */}
       {banner && (
         <div
           role={banner.type === 'error' ? 'alert' : 'status'}
-          className={`shrink-0 flex items-center justify-between gap-3 px-4 py-2 text-xs border-b ${
+          className={`shrink-0 flex flex-wrap items-center justify-between gap-3 px-4 py-2 text-xs border-b ${
             banner.type === 'error'
               ? 'bg-rose-950/75 border-rose-500/35 text-rose-200'
               : 'bg-cyan-950/55 border-cyan-500/30 text-cyan-100'
           }`}
         >
-          <div className="flex items-center gap-2 min-w-0">
+          <div className="flex items-center gap-2 min-w-0 flex-1">
             {banner.type === 'error' ? (
               <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-rose-400" aria-hidden="true" />
             ) : (
               <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-cyan-400" aria-hidden="true" />
             )}
-            <span className="truncate">{banner.message}</span>
+            <span className="sm:truncate leading-snug">{banner.message}</span>
           </div>
-          <button
-            type="button"
-            onClick={() => setBanner(null)}
-            aria-label="Dismiss message"
-            className="text-slate-300 hover:text-white shrink-0 cursor-pointer"
-          >
-            <X className="w-3.5 h-3.5" aria-hidden="true" />
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {banner.actionLabel && banner.onAction && (
+              <button
+                type="button"
+                onClick={banner.onAction}
+                className="px-2.5 py-1 rounded-md bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/50 text-[11px] font-semibold text-rose-100 whitespace-nowrap cursor-pointer"
+              >
+                {banner.actionLabel}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setBanner(null)}
+              aria-label="Dismiss message"
+              className="text-slate-300 hover:text-white shrink-0 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          </div>
         </div>
       )}
 
@@ -521,6 +1093,8 @@ export default function App() {
       <SettingsModal
         open={settingsOpen}
         settings={settings}
+        kaggleAccounts={kaggleAccounts}
+        onKaggleAccountsChange={commitKaggleAccounts}
         onClose={() => setSettingsOpen(false)}
         onSave={handleSaveSettings}
       />
@@ -532,6 +1106,55 @@ export default function App() {
         onLoad={handleLoadHistoryItem}
         onDelete={handleDeleteHistoryItem}
       />
+
+      {/* Non-blocking floating toast notifications */}
+      {toasts.length > 0 && (
+        <div
+          className="fixed top-14 right-4 z-[60] flex flex-col gap-2 w-[calc(100vw-2rem)] max-w-[300px] pointer-events-none"
+          aria-live="polite"
+          data-testid="toast-stack"
+        >
+          {toasts.map((toast) => (
+            <div
+              key={toast.id}
+              role="status"
+              className={`pointer-events-auto flex items-start gap-2.5 px-3.5 py-2.5 rounded-lg border shadow-xl text-xs ${
+                toast.type === 'success'
+                  ? 'bg-emerald-950/95 border-emerald-500/45 text-emerald-200'
+                  : toast.type === 'warning'
+                    ? 'bg-amber-950/95 border-amber-500/45 text-amber-200'
+                    : toast.type === 'error'
+                      ? 'bg-rose-950/95 border-rose-500/45 text-rose-200'
+                      : 'bg-[#111722]/95 border-cyan-500/40 text-cyan-100'
+              }`}
+            >
+              {toast.type === 'success' ? (
+                <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400 mt-0.5" aria-hidden="true" />
+              ) : (
+                <AlertTriangle
+                  className={`w-4 h-4 shrink-0 mt-0.5 ${
+                    toast.type === 'warning'
+                      ? 'text-amber-400'
+                      : toast.type === 'error'
+                        ? 'text-rose-400'
+                        : 'text-cyan-400'
+                  }`}
+                  aria-hidden="true"
+                />
+              )}
+              <span className="leading-snug flex-1">{toast.message}</span>
+              <button
+                type="button"
+                onClick={() => dismissToast(toast.id)}
+                aria-label="Dismiss notification"
+                className="text-slate-400 hover:text-white shrink-0 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

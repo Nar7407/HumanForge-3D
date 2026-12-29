@@ -60,6 +60,30 @@ export interface PhotoSlots {
 export interface AppSettings {
   mode: ExecutionMode;
   backendUrl: string;
+  workerUrl: string;
+}
+
+export type KaggleAccountStatus = 'ready' | 'booting' | 'active' | 'quota_hit';
+
+export interface KaggleAccount {
+  id: string;
+  username: string;
+  apiKey: string;
+  status: KaggleAccountStatus;
+  addedAt: string;
+}
+
+export interface GpuConnectionState {
+  phase: 'offline' | 'booting' | 'live';
+  accountId: string | null;
+  username: string | null;
+  elapsedSec: number;
+}
+
+export interface ToastMessage {
+  id: string;
+  type: 'success' | 'warning' | 'error' | 'info';
+  message: string;
 }
 
 export interface LandmarkPoint {

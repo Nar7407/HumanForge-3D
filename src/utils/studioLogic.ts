@@ -48,6 +48,7 @@ export const DEFAULT_GENERATION_SETTINGS: GenerationSettings = {
 export const DEFAULT_APP_SETTINGS: AppSettings = {
   mode: 'standalone',
   backendUrl: '',
+  workerUrl: '',
 };
 
 export const HAIR_ZONE_META: Array<{ id: HairZoneId; label: string; description: string }> = [
