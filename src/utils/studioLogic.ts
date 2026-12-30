@@ -369,7 +369,54 @@ export function computeBrushDisplacement(
 }
 
 export function normalizeBackendUrl(rawUrl: string): string {
-  return rawUrl.trim().replace(/\/+$/, '');
+  let clean = rawUrl.trim();
+  if (!clean) return '';
+  // Force https:// to avoid Mixed Content errors on HTTPS studio origins
+  clean = clean.replace(/^http:\/\//i, 'https://');
+  // Strip trailing slashes and any trailing /health segment(s)
+  clean = clean.replace(/\/+$/, '');
+  while (/\/health$/i.test(clean)) {
+    clean = clean.replace(/\/health$/i, '').replace(/\/+$/, '');
+  }
+  return clean;
+}
+
+export function buildBackendHeaders(
+  url: string,
+  extra?: Record<string, string>,
+): Record<string, string> {
+  const headers: Record<string, string> = { ...(extra ?? {}) };
+  const lower = url.toLowerCase();
+  if (lower.includes('pinggy')) {
+    headers['X-Pinggy-No-Screen'] = '1';
+  }
+  if (lower.includes('ngrok')) {
+    headers['ngrok-skip-browser-warning'] = 'true';
+  }
+  return headers;
+}
+
+export function buildBackendFetchInit(url: string, init: RequestInit = {}): RequestInit {
+  const extra: Record<string, string> = {};
+  if (init.headers) {
+    if (init.headers instanceof Headers) {
+      init.headers.forEach((value, key) => {
+        extra[key] = value;
+      });
+    } else if (Array.isArray(init.headers)) {
+      for (const [key, value] of init.headers) {
+        extra[key] = value;
+      }
+    } else {
+      Object.assign(extra, init.headers);
+    }
+  }
+  return {
+    ...init,
+    mode: 'cors',
+    credentials: 'omit',
+    headers: buildBackendHeaders(url, extra),
+  };
 }
 
 export function validateBackendUrl(rawUrl: string): { valid: boolean; normalized: string; error?: string } {
@@ -383,8 +430,8 @@ export function validateBackendUrl(rawUrl: string): { valid: boolean; normalized
   }
   try {
     const parsed = new URL(clean);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return { valid: false, normalized: '', error: 'URL must start with http:// or https://.' };
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return { valid: false, normalized: '', error: 'URL must start with https://.' };
     }
     return { valid: true, normalized: clean };
   } catch {

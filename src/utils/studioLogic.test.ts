@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   averageRegionColor,
+  buildBackendFetchInit,
+  buildBackendHeaders,
   computeBrushDisplacement,
   computeBrushFalloff,
   formatBytes,
@@ -52,14 +54,36 @@ test('computeBrushDisplacement handles grow, shrink, pinch, puff, and none', () 
   assert.ok(puff[0] > 0 && puff[1] > 0, 'puff expands away from center and along normal');
 });
 
-test('normalizeBackendUrl and validateBackendUrl accept http/https and strip trailing slashes', () => {
+test('normalizeBackendUrl and validateBackendUrl upgrade http to https and strip /health + trailing slashes', () => {
   assert.equal(normalizeBackendUrl('  https://xxxx.trycloudflare.com///  '), 'https://xxxx.trycloudflare.com');
+  assert.equal(normalizeBackendUrl('  http://demo.a.free.pinggy.link/health///  '), 'https://demo.a.free.pinggy.link');
+  assert.equal(normalizeBackendUrl('HTTP://demo.ngrok-free.app/HEALTH/'), 'https://demo.ngrok-free.app');
   assert.equal(validateBackendUrl('').valid, false);
   assert.equal(validateBackendUrl('ftp://host.local').valid, false);
   assert.equal(validateBackendUrl('not-a-url').valid, false);
-  const good = validateBackendUrl('https://xxxx.trycloudflare.com///');
+  const good = validateBackendUrl('http://abcd.a.pinggy.link/health///');
   assert.equal(good.valid, true);
-  assert.equal(good.normalized, 'https://xxxx.trycloudflare.com');
+  assert.equal(good.normalized, 'https://abcd.a.pinggy.link');
+});
+
+test('buildBackendHeaders and buildBackendFetchInit enforce CORS options and Pinggy/ngrok headers', () => {
+  const pinggyInit = buildBackendFetchInit('https://abcd.a.free.pinggy.link/health', { method: 'GET' });
+  assert.equal(pinggyInit.mode, 'cors');
+  assert.equal(pinggyInit.credentials, 'omit');
+  assert.deepEqual(pinggyInit.headers, { 'X-Pinggy-No-Screen': '1' });
+
+  const ngrokHeaders = buildBackendHeaders('https://abc123.ngrok-free.app/api/reconstruct', {
+    Accept: 'model/gltf-binary',
+  });
+  assert.deepEqual(ngrokHeaders, {
+    Accept: 'model/gltf-binary',
+    'ngrok-skip-browser-warning': 'true',
+  });
+
+  const plainInit = buildBackendFetchInit('https://xxxx.trycloudflare.com', { method: 'POST' });
+  assert.equal(plainInit.mode, 'cors');
+  assert.equal(plainInit.credentials, 'omit');
+  assert.deepEqual(plainInit.headers, {});
 });
 
 test('parseHealthResponse validates ok status and handles tunnel offline errors', () => {

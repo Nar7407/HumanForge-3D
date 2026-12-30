@@ -15,7 +15,12 @@ import {
   Cloud,
 } from 'lucide-react';
 import type { AppSettings, ExecutionMode, KaggleAccount } from '../types/studio';
-import { normalizeBackendUrl, parseHealthResponse, validateBackendUrl } from '../utils/studioLogic';
+import {
+  buildBackendFetchInit,
+  normalizeBackendUrl,
+  parseHealthResponse,
+  validateBackendUrl,
+} from '../utils/studioLogic';
 import {
   createKaggleAccount,
   getAccountStatusLabel,
@@ -144,16 +149,21 @@ export function SettingsModal({
       return;
     }
 
-    setBackendUrl(checked.normalized);
+    const targetBase = normalizeBackendUrl(checked.normalized);
+    setBackendUrl(targetBase);
     setTestState('testing');
     setTestMessage('');
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 10_000);
+    const healthUrl = `${targetBase}/health`;
     try {
-      const res = await fetch(`${checked.normalized}/health`, {
-        method: 'GET',
-        signal: controller.signal,
-      });
+      const res = await fetch(
+        healthUrl,
+        buildBackendFetchInit(healthUrl, {
+          method: 'GET',
+          signal: controller.signal,
+        }),
+      );
       let body: unknown = null;
       const text = await res.text();
       if (text.trim()) {
@@ -169,17 +179,19 @@ export function SettingsModal({
         setTestMessage(parsed.label);
       } else {
         setTestState('error');
-        setTestMessage(parsed.error ?? `Health check failed (HTTP ${res.status}).`);
+        const detail = parsed.error ?? `Health check failed (HTTP ${res.status}).`;
+        setTestMessage(detail.includes(`${res.status}`) ? detail : `HTTP ${res.status}: ${detail}`);
       }
     } catch (err) {
       setTestState('error');
+      const errMsg = err instanceof Error && err.message ? err.message : String(err);
       if (err instanceof DOMException && err.name === 'AbortError') {
         setTestMessage(
-          'Connection timed out after 10 seconds. Check that the Cloudflare Tunnel and FastAPI backend are running.',
+          `Connection timed out after 10 seconds (${errMsg}). Check that the tunnel and FastAPI backend are running.`,
         );
       } else {
         setTestMessage(
-          'Could not reach backend API (CORS blocked, tunnel offline, or DNS error). Verify CORS allows this origin and try again.',
+          `Could not reach ${healthUrl} (${errMsg}). Check CORS headers, tunnel status, or URL.`,
         );
       }
     } finally {

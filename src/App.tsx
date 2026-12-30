@@ -37,10 +37,12 @@ import {
   DEFAULT_GENERATION_SETTINGS,
   DEFAULT_GROOMING,
   SAMPLE_PORTRAITS,
+  buildBackendFetchInit,
   createIdlePipelineStages,
   createInitialPipelineStages,
   formatBytes,
   isValidGlbBuffer,
+  normalizeBackendUrl,
   parseErrorDetail,
   parseHealthResponse,
   validateBackendUrl,
@@ -289,10 +291,15 @@ export default function App() {
     parentSignal.addEventListener('abort', onParentAbort, { once: true });
     const timer = window.setTimeout(() => controller.abort(), 10_000);
     try {
-      const res = await fetch(`${baseUrl}/health`, {
-        method: 'GET',
-        signal: controller.signal,
-      });
+      const cleanBase = normalizeBackendUrl(baseUrl);
+      const healthUrl = `${cleanBase}/health`;
+      const res = await fetch(
+        healthUrl,
+        buildBackendFetchInit(healthUrl, {
+          method: 'GET',
+          signal: controller.signal,
+        }),
+      );
       const text = await res.text();
       let body: unknown = null;
       if (text.trim()) {
@@ -616,22 +623,31 @@ export default function App() {
           );
         }, 1800);
 
+        const targetBase = normalizeBackendUrl(checked.normalized);
+        const reconstructUrl = `${targetBase}/api/reconstruct`;
+
         try {
           const form = new FormData();
           const frontBlob = await (await fetch(photos.front)).blob();
           const ext = frontBlob.type.includes('png') ? 'png' : 'jpg';
           form.append('file', frontBlob, `front.${ext}`);
 
-          const res = await fetch(`${checked.normalized}/api/reconstruct`, {
-            method: 'POST',
-            body: form,
-            signal: controller.signal,
-          });
+          const res = await fetch(
+            reconstructUrl,
+            buildBackendFetchInit(reconstructUrl, {
+              method: 'POST',
+              body: form,
+              signal: controller.signal,
+            }),
+          );
 
           if (!res.ok) {
             const errorText = await res.text();
             const parsedDetail = parseErrorDetail(res.status, errorText);
-            const tunnelErr = new Error(parsedDetail) as Error & { isTunnelError?: boolean };
+            const message = parsedDetail.includes(`${res.status}`)
+              ? parsedDetail
+              : `HTTP ${res.status}: ${parsedDetail}`;
+            const tunnelErr = new Error(message) as Error & { isTunnelError?: boolean };
             tunnelErr.isTunnelError = isTunnelFailureStatus(res.status);
             throw tunnelErr;
           }
@@ -664,16 +680,20 @@ export default function App() {
             backendErr instanceof Error &&
               (backendErr as Error & { isTunnelError?: boolean }).isTunnelError,
           );
+          const rawErrMsg =
+            backendErr instanceof Error && backendErr.message
+              ? backendErr.message
+              : String(backendErr);
           if (isTimeout) {
             const err = new Error(
-              'Reconstruction timed out after 90 seconds. Check GPU worker status and retry.',
+              `Reconstruction timed out after 90 seconds (${rawErrMsg}). Check GPU worker status and retry.`,
             ) as Error & { isTunnelError?: boolean };
             err.isTunnelError = true;
             throw err;
           }
           if (isNetErr) {
             const err = new Error(
-              'Could not reach backend API (Kaggle session expired, CORS blocked, or Cloudflare Tunnel offline).',
+              `Could not reach ${reconstructUrl} (${rawErrMsg}). Check CORS headers, tunnel status, or reconnect.`,
             ) as Error & { isTunnelError?: boolean };
             err.isTunnelError = true;
             throw err;
