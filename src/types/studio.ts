@@ -12,13 +12,34 @@ export type ExecutionMode = 'standalone' | 'backend';
 
 export type PipelineStageStatus = 'idle' | 'running' | 'done' | 'error';
 
+export type PipelineStageId =
+  | 'views'
+  | 'glr'
+  | 'gnm'
+  | 'texture'
+  | 'chroma'
+  | 'mesh2hair'
+  | 'assembly';
+
 export interface PipelineStageState {
-  id: 'glr' | 'gnm' | 'chroma' | 'mesh2hair';
+  id: PipelineStageId;
+  stepNumber: number;
   label: string;
+  shortLabel: string;
   detail: string;
   status: PipelineStageStatus;
   progress: number;
 }
+
+export type StudioViewId =
+  | 'front'
+  | 'left45'
+  | 'right45'
+  | 'left90'
+  | 'right90'
+  | 'back180';
+
+export type StudioTurnaroundViews = Record<StudioViewId, string | null>;
 
 export interface HairZonesEnabled {
   headHair: boolean;
@@ -105,6 +126,7 @@ export interface HistoryCharacter {
   thumbnail: string;
   mode: ExecutionMode;
   photos: PhotoSlots;
+  turnaroundViews?: StudioTurnaroundViews;
   grooming: GroomingConfig;
   expressions: ExpressionState;
   viewMode: ViewMode;
@@ -118,10 +140,37 @@ export interface ViewportStats {
   drawCalls: number;
 }
 
+export interface Vec3Point {
+  x: number;
+  y: number;
+  z: number;
+}
+
+export interface GnmAnchors {
+  rightBrow: Vec3Point[];
+  leftBrow: Vec3Point[];
+  mustacheCenter: Vec3Point | null;
+  mouthLeft: Vec3Point | null;
+  mouthRight: Vec3Point | null;
+  chin: Vec3Point | null;
+  jawContour: Vec3Point[];
+  scalpTop: Vec3Point | null;
+  bboxMin: Vec3Point | null;
+  bboxMax: Vec3Point | null;
+}
+
 export interface LoadedGlbInfo {
   name: string;
   sizeBytes: number;
   url?: string;
   buffer?: ArrayBuffer;
   source?: 'upload' | 'backend';
+  anchors?: GnmAnchors | null;
+}
+
+export interface LoadedHairGlbInfo {
+  name: string;
+  sizeBytes: number;
+  url?: string;
+  buffer?: ArrayBuffer;
 }

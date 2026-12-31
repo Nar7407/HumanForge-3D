@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import {
   X,
   Server,
@@ -37,6 +37,7 @@ interface SettingsModalProps {
   onKaggleAccountsChange: (next: KaggleAccount[]) => void;
   onClose: () => void;
   onSave: (next: AppSettings) => void;
+  onHealthCheckSuccess?: (normalizedUrl: string) => void;
 }
 
 const STATUS_BADGE_STYLES: Record<KaggleAccount['status'], string> = {
@@ -53,6 +54,7 @@ export function SettingsModal({
   onKaggleAccountsChange,
   onClose,
   onSave,
+  onHealthCheckSuccess,
 }: SettingsModalProps) {
   const [mode, setMode] = useState<ExecutionMode>(settings.mode);
   const [backendUrl, setBackendUrl] = useState(settings.backendUrl);
@@ -67,8 +69,10 @@ export function SettingsModal({
   const [showApiKey, setShowApiKey] = useState(false);
   const [accountFormError, setAccountFormError] = useState('');
 
+  const wasOpenRef = useRef(false);
+
   useEffect(() => {
-    if (open) {
+    if (open && !wasOpenRef.current) {
       const normalized = normalizeBackendUrl(settings.backendUrl);
       const valid = validateBackendUrl(normalized).valid;
       setMode(settings.mode === 'backend' && valid ? 'backend' : 'standalone');
@@ -82,6 +86,7 @@ export function SettingsModal({
       setShowApiKey(false);
       setAccountFormError('');
     }
+    wasOpenRef.current = open;
   }, [open, settings.mode, settings.backendUrl, settings.workerUrl]);
 
   if (!open) return null;
@@ -177,6 +182,7 @@ export function SettingsModal({
       if (parsed.ok) {
         setTestState('ok');
         setTestMessage(parsed.label);
+        onHealthCheckSuccess?.(targetBase);
       } else {
         setTestState('error');
         const detail = parsed.error ?? `Health check failed (HTTP ${res.status}).`;

@@ -9,21 +9,33 @@ import {
   Loader2,
   Eye,
   AlertCircle,
+  Sparkles,
+  RefreshCw,
 } from 'lucide-react';
 import type {
   ExecutionMode,
   GenerationSettings,
   LoadedGlbInfo,
-  PhotoSlots,
   PipelineStageState,
+  StudioTurnaroundViews,
+  StudioViewId,
   ViewMode,
 } from '../types/studio';
-import { formatBytes, generateGlrLandmarkMesh } from '../utils/studioLogic';
+import {
+  STUDIO_VIEW_META,
+  countCapturedViews,
+  formatBytes,
+  generateGlrLandmarkMesh,
+} from '../utils/studioLogic';
 import type { FaceAnalysisResult } from '../utils/faceFitMath';
 
 interface PhotoUploadPanelProps {
-  photos: PhotoSlots;
-  onPhotoChange: (slot: keyof PhotoSlots, dataUrl: string | null) => void;
+  sourcePhoto: string | null;
+  onSourcePhotoChange: (dataUrl: string | null) => void;
+  turnaroundViews: StudioTurnaroundViews;
+  onTurnaroundViewChange: (viewId: StudioViewId, dataUrl: string | null) => void;
+  onGenerateTurnaround: () => void;
+  onRegenerateView: (viewId: StudioViewId) => void;
   onLoadSample: () => void;
   customGlb: LoadedGlbInfo | null;
   onUploadGlb: (file: File) => void;
@@ -44,15 +56,13 @@ interface PhotoUploadPanelProps {
   faceAnalysis?: FaceAnalysisResult | null;
 }
 
-const SLOTS: Array<{ key: keyof PhotoSlots; label: string; required?: boolean }> = [
-  { key: 'front', label: 'Front Photo', required: true },
-  { key: 'left', label: 'Left Profile' },
-  { key: 'right', label: 'Right Profile' },
-];
-
 export function PhotoUploadPanel({
-  photos,
-  onPhotoChange,
+  sourcePhoto,
+  onSourcePhotoChange,
+  turnaroundViews,
+  onTurnaroundViewChange,
+  onGenerateTurnaround,
+  onRegenerateView,
   onLoadSample,
   customGlb,
   onUploadGlb,
@@ -72,9 +82,10 @@ export function PhotoUploadPanel({
   liveProgressText,
   faceAnalysis,
 }: PhotoUploadPanelProps) {
-  const [dragOverSlot, setDragOverSlot] = useState<keyof PhotoSlots | null>(null);
+  const [dragOverSlot, setDragOverSlot] = useState<'source' | StudioViewId | null>(null);
   const glbInputRef = useRef<HTMLInputElement | null>(null);
-  const fileInputsRef = useRef<Record<string, HTMLInputElement | null>>({});
+  const sourceInputRef = useRef<HTMLInputElement | null>(null);
+  const viewInputsRef = useRef<Record<string, HTMLInputElement | null>>({});
 
   const fallbackMesh = useMemo(() => generateGlrLandmarkMesh(0.5, 0.495, 1.05), []);
   const glrMesh =
@@ -82,32 +93,42 @@ export function PhotoUploadPanel({
       ? { points: faceAnalysis.overlayPoints, edges: faceAnalysis.overlayEdges }
       : fallbackMesh;
 
-  const readFileAsDataUrl = (file: File, slot: keyof PhotoSlots) => {
+  const capturedCount = countCapturedViews(turnaroundViews);
+  const activeFront = turnaroundViews.front ?? sourcePhoto;
+
+  const readFileAsDataUrl = (file: File, onReady: (dataUrl: string) => void) => {
     if (!file.type.startsWith('image/')) return;
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === 'string') {
-        onPhotoChange(slot, reader.result);
+        onReady(reader.result);
       }
     };
     reader.readAsDataURL(file);
   };
 
-  const handleDrop = (e: React.DragEvent, slot: keyof PhotoSlots) => {
+  const handleSourceDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setDragOverSlot(null);
     const file = e.dataTransfer.files?.[0];
-    if (file) readFileAsDataUrl(file, slot);
+    if (file) readFileAsDataUrl(file, onSourcePhotoChange);
+  };
+
+  const handleViewDrop = (e: React.DragEvent, viewId: StudioViewId) => {
+    e.preventDefault();
+    setDragOverSlot(null);
+    const file = e.dataTransfer.files?.[0];
+    if (file) readFileAsDataUrl(file, (url) => onTurnaroundViewChange(viewId, url));
   };
 
   return (
     <aside className="flex flex-col h-full bg-[#0E1117] border-r border-[#1F2430] overflow-y-auto studio-scroll">
-      <div className="p-4 space-y-5">
-        {/* Input header */}
+      <div className="p-4 space-y-4">
+        {/* Panel Header */}
         <div className="flex items-center justify-between gap-2">
           <div>
             <h2 className="text-xs font-semibold tracking-wide text-slate-200">
-              Multi-Angle Capture
+              6-View Studio Reference
             </h2>
             <p className="text-[11px] text-slate-500 mt-0.5">
               {executionMode === 'backend' ? 'Live FastAPI backend' : 'Standalone preview pipeline'}
@@ -122,226 +143,258 @@ export function PhotoUploadPanel({
           </button>
         </div>
 
-        {/* Front Photo Primary Slot */}
-        <div className="space-y-2.5">
-          {SLOTS.slice(0, 1).map(({ key, label, required }) => {
-            const src = photos[key];
-            return (
-              <div key={key}>
-                <div className="flex items-center justify-between mb-1.5">
-                  <span className="text-[11px] font-medium text-slate-300">
-                    {label} {required && <span className="text-cyan-400">*</span>}
-                  </span>
-                  <div className="flex items-center gap-2">
-                    {src && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => onToggleFaceGuide(!showFaceGuide)}
-                          className={`text-[11px] cursor-pointer ${
-                            showFaceGuide ? 'text-slate-200' : 'text-slate-500 hover:text-slate-300'
-                          }`}
-                        >
-                          Guide
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onToggleLandmarks(!showLandmarks)}
-                          className={`text-[11px] cursor-pointer ${
-                            showLandmarks ? 'text-cyan-300' : 'text-slate-500 hover:text-slate-300'
-                          }`}
-                        >
-                          GLR Mesh
-                        </button>
-                      </>
-                    )}
-                  </div>
-                </div>
-
-                <div
-                  onDragOver={(e) => {
-                    e.preventDefault();
-                    setDragOverSlot(key);
-                  }}
-                  onDragLeave={() => setDragOverSlot(null)}
-                  onDrop={(e) => handleDrop(e, key)}
-                  className={`relative aspect-[3/3.4] w-full rounded-lg border overflow-hidden transition-colors ${
-                    dragOverSlot === key
-                      ? 'border-cyan-400 bg-cyan-500/10'
-                      : 'border-[#1F2430] bg-[#0B0D12]'
-                  }`}
-                >
-                  {src ? (
-                    <>
-                      <img
-                        src={src}
-                        alt="Front portrait input"
-                        referrerPolicy="no-referrer"
-                        className="w-full h-full object-cover object-center"
-                      />
-
-                      {/* Automatic face-centering guide overlay */}
-                      {showFaceGuide && (
-                        <svg
-                          viewBox="0 0 100 100"
-                          className="absolute inset-0 w-full h-full pointer-events-none"
-                          aria-hidden="true"
-                        >
-                          <ellipse
-                            cx="50"
-                            cy="46"
-                            rx="24"
-                            ry="31"
-                            fill="none"
-                            stroke="rgba(226,232,240,0.42)"
-                            strokeWidth="0.45"
-                            strokeDasharray="2 1.6"
-                          />
-                          <line
-                            x1="50"
-                            y1="10"
-                            x2="50"
-                            y2="82"
-                            stroke="rgba(226,232,240,0.2)"
-                            strokeWidth="0.3"
-                          />
-                          <line
-                            x1="22"
-                            y1="40"
-                            x2="78"
-                            y2="40"
-                            stroke="rgba(226,232,240,0.2)"
-                            strokeWidth="0.3"
-                          />
-                        </svg>
-                      )}
-
-                      {/* Stage 1 GLR v4 2D Facial Landmark Mesh Overlay */}
-                      {showLandmarks && (
-                        <svg
-                          viewBox="0 0 100 100"
-                          preserveAspectRatio="none"
-                          className="absolute inset-0 w-full h-full pointer-events-none"
-                          data-testid="glr-landmark-overlay"
-                          aria-label="GLR facial landmark mesh overlay"
-                        >
-                          {glrMesh.edges.map((edge, idx) => {
-                            const p1 = glrMesh.points[edge.a];
-                            const p2 = glrMesh.points[edge.b];
-                            const color =
-                              edge.group === 'mesh'
-                                ? 'rgba(56,189,248,0.34)'
-                                : edge.group === 'contour'
-                                  ? 'rgba(52,211,153,0.72)'
-                                  : 'rgba(34,211,238,0.82)';
-                            return (
-                              <line
-                                key={idx}
-                                x1={p1.x * 100}
-                                y1={p1.y * 100}
-                                x2={p2.x * 100}
-                                y2={p2.y * 100}
-                                stroke={color}
-                                strokeWidth={edge.group === 'mesh' ? 0.25 : 0.42}
-                              />
-                            );
-                          })}
-                          {glrMesh.points.map((pt, idx) => (
-                            <circle
-                              key={idx}
-                              cx={pt.x * 100}
-                              cy={pt.y * 100}
-                              r={pt.group === 'mesh' ? 0.48 : 0.65}
-                              fill={pt.group === 'contour' ? '#34d399' : '#22d3ee'}
-                            />
-                          ))}
-                        </svg>
-                      )}
-
-                      <div className="absolute bottom-2 right-2 flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => fileInputsRef.current[key]?.click()}
-                          className="px-2 py-1 rounded-md bg-[#0B0D12]/90 border border-[#2a3140] text-[10px] font-medium text-slate-200 hover:border-cyan-500/50 cursor-pointer"
-                        >
-                          Replace
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onPhotoChange(key, null)}
-                          aria-label="Remove front photo"
-                          className="p-1 rounded-md bg-[#0B0D12]/90 border border-[#2a3140] text-slate-400 hover:text-rose-300 cursor-pointer"
-                        >
-                          <X className="w-3 h-3" aria-hidden="true" />
-                        </button>
-                      </div>
-                    </>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => fileInputsRef.current[key]?.click()}
-                      className="w-full h-full flex flex-col items-center justify-center gap-2 p-4 text-center hover:bg-[#131720] transition-colors cursor-pointer"
-                    >
-                      <ScanFace className="w-7 h-7 text-slate-500" aria-hidden="true" />
-                      <span className="text-xs font-medium text-slate-300">
-                        Drop front portrait
-                      </span>
-                      <span className="text-[11px] text-slate-500">
-                        Even lighting · neutral pose · JPG or PNG
-                      </span>
-                    </button>
-                  )}
-                  <input
-                    ref={(el) => {
-                      fileInputsRef.current[key] = el;
-                    }}
-                    type="file"
-                    accept="image/*"
-                    className="hidden"
-                    onChange={(e) => {
-                      const f = e.target.files?.[0];
-                      if (f) readFileAsDataUrl(f, key);
-                      e.target.value = '';
-                    }}
-                  />
-                </div>
-              </div>
-            );
-          })}
-
-          {/* Optional Left & Right Profile Slots */}
-          <div className="grid grid-cols-2 gap-2.5">
-            {SLOTS.slice(1).map(({ key, label }) => {
-              const src = photos[key];
-              return (
-                <div key={key}>
-                  <span className="block text-[11px] text-slate-400 mb-1">{label}</span>
-                  <div
-                    onDragOver={(e) => {
-                      e.preventDefault();
-                      setDragOverSlot(key);
-                    }}
-                    onDragLeave={() => setDragOverSlot(null)}
-                    onDrop={(e) => handleDrop(e, key)}
-                    className={`relative aspect-[3/3.2] rounded-lg border overflow-hidden transition-colors ${
-                      dragOverSlot === key
-                        ? 'border-cyan-400 bg-cyan-500/10'
-                        : 'border-[#1F2430] bg-[#0B0D12]'
+        {/* Step 1 Source Front Portrait */}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-medium text-slate-300">
+              Source Portrait <span className="text-cyan-400">*</span>
+            </span>
+            <div className="flex items-center gap-2">
+              {activeFront && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => onToggleFaceGuide(!showFaceGuide)}
+                    className={`text-[11px] cursor-pointer ${
+                      showFaceGuide ? 'text-slate-200' : 'text-slate-500 hover:text-slate-300'
                     }`}
                   >
+                    Guide
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onToggleLandmarks(!showLandmarks)}
+                    className={`text-[11px] cursor-pointer ${
+                      showLandmarks ? 'text-cyan-300' : 'text-slate-500 hover:text-slate-300'
+                    }`}
+                  >
+                    GLR Mesh
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragOverSlot('source');
+            }}
+            onDragLeave={() => setDragOverSlot(null)}
+            onDrop={handleSourceDrop}
+            className={`relative aspect-[4/3] w-full rounded-lg border overflow-hidden transition-colors ${
+              dragOverSlot === 'source'
+                ? 'border-cyan-400 bg-cyan-500/10'
+                : 'border-[#1F2430] bg-[#0B0D12]'
+            }`}
+          >
+            {activeFront ? (
+              <>
+                <img
+                  src={activeFront}
+                  alt="Front source portrait"
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-cover object-center"
+                />
+
+                {showFaceGuide && (
+                  <svg
+                    viewBox="0 0 100 100"
+                    className="absolute inset-0 w-full h-full pointer-events-none"
+                    aria-hidden="true"
+                  >
+                    <ellipse
+                      cx="50"
+                      cy="46"
+                      rx="24"
+                      ry="31"
+                      fill="none"
+                      stroke="rgba(226,232,240,0.42)"
+                      strokeWidth="0.45"
+                      strokeDasharray="2 1.6"
+                    />
+                    <line
+                      x1="50"
+                      y1="10"
+                      x2="50"
+                      y2="82"
+                      stroke="rgba(226,232,240,0.2)"
+                      strokeWidth="0.3"
+                    />
+                    <line
+                      x1="22"
+                      y1="40"
+                      x2="78"
+                      y2="40"
+                      stroke="rgba(226,232,240,0.2)"
+                      strokeWidth="0.3"
+                    />
+                  </svg>
+                )}
+
+                {showLandmarks && (
+                  <svg
+                    viewBox="0 0 100 100"
+                    preserveAspectRatio="none"
+                    className="absolute inset-0 w-full h-full pointer-events-none"
+                    data-testid="glr-landmark-overlay"
+                    aria-label="GLR facial landmark mesh overlay"
+                  >
+                    {glrMesh.edges.map((edge, idx) => {
+                      const p1 = glrMesh.points[edge.a];
+                      const p2 = glrMesh.points[edge.b];
+                      const color =
+                        edge.group === 'mesh'
+                          ? 'rgba(56,189,248,0.34)'
+                          : edge.group === 'contour'
+                            ? 'rgba(52,211,153,0.72)'
+                            : 'rgba(34,211,238,0.82)';
+                      return (
+                        <line
+                          key={idx}
+                          x1={p1.x * 100}
+                          y1={p1.y * 100}
+                          x2={p2.x * 100}
+                          y2={p2.y * 100}
+                          stroke={color}
+                          strokeWidth={edge.group === 'mesh' ? 0.25 : 0.42}
+                        />
+                      );
+                    })}
+                    {glrMesh.points.map((pt, idx) => (
+                      <circle
+                        key={idx}
+                        cx={pt.x * 100}
+                        cy={pt.y * 100}
+                        r={pt.group === 'mesh' ? 0.48 : 0.65}
+                        fill={pt.group === 'contour' ? '#34d399' : '#22d3ee'}
+                      />
+                    ))}
+                  </svg>
+                )}
+
+                <div className="absolute bottom-2 right-2 flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => sourceInputRef.current?.click()}
+                    className="px-2 py-1 rounded-md bg-[#0B0D12]/90 border border-[#2a3140] text-[10px] font-medium text-slate-200 hover:border-cyan-500/50 cursor-pointer"
+                  >
+                    Replace
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onSourcePhotoChange(null)}
+                    aria-label="Remove source photo"
+                    className="p-1 rounded-md bg-[#0B0D12]/90 border border-[#2a3140] text-slate-400 hover:text-rose-300 cursor-pointer"
+                  >
+                    <X className="w-3 h-3" aria-hidden="true" />
+                  </button>
+                </div>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={() => sourceInputRef.current?.click()}
+                className="w-full h-full flex flex-col items-center justify-center gap-2 p-4 text-center hover:bg-[#131720] transition-colors cursor-pointer"
+              >
+                <ScanFace className="w-7 h-7 text-slate-500" aria-hidden="true" />
+                <span className="text-xs font-medium text-slate-300">
+                  Drop casual front portrait
+                </span>
+                <span className="text-[11px] text-slate-500">
+                  JPG or PNG · neutral pose works best
+                </span>
+              </button>
+            )}
+            <input
+              ref={sourceInputRef}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) readFileAsDataUrl(f, onSourcePhotoChange);
+                e.target.value = '';
+              }}
+            />
+          </div>
+
+          <button
+            type="button"
+            disabled={!sourcePhoto}
+            onClick={onGenerateTurnaround}
+            data-testid="generate-turnaround-btn"
+            className="w-full flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-[#161c28] hover:bg-[#1d2536] disabled:bg-[#11151d] disabled:text-slate-600 border border-cyan-500/35 disabled:border-[#1F2430] text-[11px] font-semibold text-cyan-200 transition-colors cursor-pointer disabled:cursor-not-allowed"
+          >
+            <Sparkles className="w-3.5 h-3.5 text-cyan-400" aria-hidden="true" />
+            <span>Generate 6-View Studio Turnaround</span>
+          </button>
+        </div>
+
+        {/* 3x2 Studio Reference Card Grid */}
+        <div className="space-y-2 pt-2 border-t border-[#1F2430]">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-medium text-slate-300">
+              Turnaround Views
+            </span>
+            <span className="font-mono text-[10px] tabular-nums text-emerald-300">
+              {capturedCount}/6 CAPTURED
+            </span>
+          </div>
+
+          <div
+            className="grid grid-cols-2 gap-2"
+            data-testid="turnaround-grid"
+            aria-label="6-view studio turnaround reference cards"
+          >
+            {STUDIO_VIEW_META.map((meta) => {
+              const src = turnaroundViews[meta.id];
+              return (
+                <div
+                  key={meta.id}
+                  data-testid={`turnaround-card-${meta.id}`}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setDragOverSlot(meta.id);
+                  }}
+                  onDragLeave={() => setDragOverSlot(null)}
+                  onDrop={(e) => handleViewDrop(e, meta.id)}
+                  className={`flex flex-col rounded-lg border overflow-hidden transition-colors ${
+                    dragOverSlot === meta.id
+                      ? 'border-cyan-400 bg-cyan-500/10'
+                      : src
+                        ? 'border-emerald-500/30 bg-[#0B0D12]'
+                        : 'border-[#1F2430] bg-[#0B0D12]'
+                  }`}
+                >
+                  {/* Angle Header */}
+                  <div className="flex items-center justify-between gap-1 px-1.5 py-1 bg-[#121620] border-b border-[#1F2430]">
+                    <span className="text-[9px] font-mono font-semibold text-slate-300 truncate">
+                      {meta.badge}
+                    </span>
+                    {src && (
+                      <span className="inline-flex items-center gap-0.5 px-1 py-0.5 rounded bg-emerald-500/15 text-[8px] font-mono font-semibold text-emerald-300 shrink-0">
+                        <Check className="w-2 h-2" aria-hidden="true" />
+                        OK
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Image Slot */}
+                  <div className="relative aspect-square w-full bg-[#090b10]">
                     {src ? (
                       <>
                         <img
                           src={src}
-                          alt={`${label} portrait input`}
+                          alt={`${meta.label} studio reference`}
                           referrerPolicy="no-referrer"
                           className="w-full h-full object-cover"
                         />
                         <button
                           type="button"
-                          onClick={() => onPhotoChange(key, null)}
-                          aria-label={`Remove ${label}`}
-                          className="absolute top-1.5 right-1.5 p-1 rounded bg-[#0B0D12]/90 border border-[#2a3140] text-slate-400 hover:text-rose-300 cursor-pointer"
+                          onClick={() => onTurnaroundViewChange(meta.id, null)}
+                          aria-label={`Clear ${meta.label} view`}
+                          className="absolute top-1 right-1 p-0.5 rounded bg-[#0B0D12]/90 border border-[#2a3140] text-slate-400 hover:text-rose-300 cursor-pointer"
                         >
                           <X className="w-2.5 h-2.5" aria-hidden="true" />
                         </button>
@@ -349,27 +402,52 @@ export function PhotoUploadPanel({
                     ) : (
                       <button
                         type="button"
-                        onClick={() => fileInputsRef.current[key]?.click()}
-                        className="w-full h-full flex flex-col items-center justify-center gap-1 p-2 text-slate-500 hover:text-slate-300 hover:bg-[#131720] transition-colors cursor-pointer"
+                        onClick={() => viewInputsRef.current[meta.id]?.click()}
+                        className="w-full h-full flex flex-col items-center justify-center gap-1 p-1.5 text-slate-500 hover:text-slate-300 hover:bg-[#131720] transition-colors cursor-pointer"
                       >
                         <Upload className="w-3.5 h-3.5" aria-hidden="true" />
-                        <span className="text-[10px]">Optional</span>
+                        <span className="text-[9px] font-medium">Upload</span>
                       </button>
                     )}
-                    <input
-                      ref={(el) => {
-                        fileInputsRef.current[key] = el;
-                      }}
-                      type="file"
-                      accept="image/*"
-                      className="hidden"
-                      onChange={(e) => {
-                        const f = e.target.files?.[0];
-                        if (f) readFileAsDataUrl(f, key);
-                        e.target.value = '';
-                      }}
-                    />
                   </div>
+
+                  {/* Per-card Actions */}
+                  <div className="flex items-center divide-x divide-[#1F2430] border-t border-[#1F2430] bg-[#0F131B]">
+                    <button
+                      type="button"
+                      onClick={() => onRegenerateView(meta.id)}
+                      title={`Regenerate ${meta.label}`}
+                      aria-label={`Regenerate ${meta.label} view`}
+                      className="flex-1 flex items-center justify-center gap-1 py-1 text-[9px] font-medium text-slate-400 hover:text-cyan-300 hover:bg-[#151b26] cursor-pointer"
+                    >
+                      <RefreshCw className="w-2.5 h-2.5" aria-hidden="true" />
+                      <span>Regen</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => viewInputsRef.current[meta.id]?.click()}
+                      title={`Manually replace ${meta.label}`}
+                      aria-label={`Replace ${meta.label} view`}
+                      className="flex-1 flex items-center justify-center gap-1 py-1 text-[9px] font-medium text-slate-400 hover:text-emerald-300 hover:bg-[#151b26] cursor-pointer"
+                    >
+                      <Upload className="w-2.5 h-2.5" aria-hidden="true" />
+                      <span>Replace</span>
+                    </button>
+                  </div>
+
+                  <input
+                    ref={(el) => {
+                      viewInputsRef.current[meta.id] = el;
+                    }}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) readFileAsDataUrl(f, (url) => onTurnaroundViewChange(meta.id, url));
+                      e.target.value = '';
+                    }}
+                  />
                 </div>
               );
             })}
@@ -467,7 +545,7 @@ export function PhotoUploadPanel({
         <div className="space-y-2">
           <button
             type="button"
-            disabled={isGenerating || !photos.front}
+            disabled={isGenerating || !activeFront}
             onClick={onGenerate}
             className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 disabled:bg-[#1b2230] disabled:text-slate-500 text-[#071015] text-xs font-semibold transition-colors cursor-pointer disabled:cursor-not-allowed"
           >
@@ -509,13 +587,13 @@ export function PhotoUploadPanel({
           </button>
         </div>
 
-        {/* 4-Stage Pipeline Stepper */}
+        {/* 7-Stage Pipeline Stepper */}
         <div className="pt-3 border-t border-[#1F2430]">
           <h3 className="text-xs font-semibold tracking-wide text-slate-200 mb-3">
             Pipeline Stages
           </h3>
-          <ol className="space-y-3" aria-label="Reconstruction pipeline stages">
-            {stages.map((stage, idx) => {
+          <ol className="space-y-2.5" aria-label="Reconstruction pipeline stages">
+            {stages.map((stage) => {
               const isDone = stage.status === 'done';
               const isRun = stage.status === 'running';
               const isErr = stage.status === 'error';
@@ -540,13 +618,13 @@ export function PhotoUploadPanel({
                       ) : isErr ? (
                         <AlertCircle className="w-2.5 h-2.5" aria-hidden="true" />
                       ) : (
-                        idx + 1
+                        stage.stepNumber
                       )}
                     </span>
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center justify-between gap-2">
                         <span
-                          className={`text-xs font-medium ${
+                          className={`text-[11px] font-medium ${
                             isDone || isRun ? 'text-slate-200' : 'text-slate-400'
                           }`}
                         >
@@ -556,9 +634,9 @@ export function PhotoUploadPanel({
                           {stage.progress}%
                         </span>
                       </div>
-                      <p className="text-[11px] text-slate-500 leading-snug">{stage.detail}</p>
+                      <p className="text-[10px] text-slate-500 leading-snug">{stage.detail}</p>
                       {(isRun || (isDone && stage.progress > 0)) && (
-                        <div className="mt-1.5 h-[2px] w-full rounded-full bg-[#1b202c] overflow-hidden">
+                        <div className="mt-1 h-[2px] w-full rounded-full bg-[#1b202c] overflow-hidden">
                           <div
                             className={`h-full transition-all duration-200 ${
                               isDone ? 'bg-emerald-400/75' : 'bg-cyan-400'

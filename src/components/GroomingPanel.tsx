@@ -1,6 +1,8 @@
+import { useRef } from 'react';
 import {
   Pipette,
   Download,
+  Upload,
   BookmarkPlus,
   RotateCcw,
   Loader2,
@@ -9,9 +11,16 @@ import {
   Minimize2,
   Magnet,
   Maximize2,
+  X,
+  Scissors,
 } from 'lucide-react';
-import type { BrushMode, GroomingConfig, HairStyleType } from '../types/studio';
-import { HAIR_COLOR_SWATCHES, HAIR_ZONE_META } from '../utils/studioLogic';
+import type {
+  BrushMode,
+  GroomingConfig,
+  HairStyleType,
+  LoadedHairGlbInfo,
+} from '../types/studio';
+import { HAIR_COLOR_SWATCHES, HAIR_ZONE_META, formatBytes } from '../utils/studioLogic';
 
 interface GroomingPanelProps {
   grooming: GroomingConfig;
@@ -25,6 +34,10 @@ interface GroomingPanelProps {
   hasFrontPhoto: boolean;
   isExporting: string | null;
   onExport: (scope: 'head' | 'hair' | 'combined') => void;
+  onExportChromaBust: () => void;
+  customHairGlb: LoadedHairGlbInfo | null;
+  onImportHairGlb: (file: File) => void;
+  onClearHairGlb: () => void;
   onSaveHistory: () => void;
 }
 
@@ -54,8 +67,13 @@ export function GroomingPanel({
   hasFrontPhoto,
   isExporting,
   onExport,
+  onExportChromaBust,
+  customHairGlb,
+  onImportHairGlb,
+  onClearHairGlb,
   onSaveHistory,
 }: GroomingPanelProps) {
+  const hairInputRef = useRef<HTMLInputElement | null>(null);
   const toggleZone = (id: keyof GroomingConfig['zones']) => {
     onGroomingChange({
       ...grooming,
@@ -273,6 +291,71 @@ export function GroomingPanel({
                 aria-label="Brush radius"
               />
             </label>
+          )}
+        </div>
+
+        {/* Real Mesh2Hair WebGPU Round-Trip Bridge */}
+        <div className="pt-3 border-t border-[#1F2430] space-y-2" data-testid="mesh2hair-bridge">
+          <div className="flex items-center gap-1.5">
+            <Scissors className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
+            <span className="text-[11px] font-semibold text-slate-200">
+              Mesh2Hair Bridge
+            </span>
+          </div>
+          <p className="text-[10px] text-slate-500 leading-snug">
+            Round-trip chroma-key busts with <span className="font-mono text-slate-400">vibegameengine/mesh-2-hair</span> and re-import the final hair groom.
+          </p>
+
+          <button
+            type="button"
+            disabled={isExporting !== null}
+            onClick={onExportChromaBust}
+            data-testid="export-chroma-bust-btn"
+            className="w-full flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-500/12 hover:bg-emerald-500/20 disabled:opacity-60 border border-emerald-500/35 text-[11px] font-medium text-emerald-200 transition-colors cursor-pointer"
+          >
+            {isExporting === 'chroma' ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+            ) : (
+              <Download className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
+            )}
+            <span>Export Chroma-Key Bust (.glb)</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => hairInputRef.current?.click()}
+            data-testid="import-hair-glb-btn"
+            className="w-full flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-[#151923] hover:bg-[#1b202d] border border-[#252b3b] text-[11px] font-medium text-slate-200 transition-colors cursor-pointer"
+          >
+            <Upload className="w-3.5 h-3.5 text-cyan-400" aria-hidden="true" />
+            <span>Import Hair Groom (.glb)</span>
+          </button>
+          <input
+            ref={hairInputRef}
+            type="file"
+            accept=".glb,.gltf"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) onImportHairGlb(file);
+              e.target.value = '';
+            }}
+          />
+
+          {customHairGlb && (
+            <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md bg-emerald-500/10 border border-emerald-500/30 text-[10px]">
+              <span className="truncate text-emerald-200">
+                {customHairGlb.name} · {formatBytes(customHairGlb.sizeBytes)}
+              </span>
+              <button
+                type="button"
+                onClick={onClearHairGlb}
+                aria-label="Remove imported hair groom"
+                className="text-slate-400 hover:text-slate-100 shrink-0 cursor-pointer"
+              >
+                <X className="w-3 h-3" aria-hidden="true" />
+              </button>
+            </div>
           )}
         </div>
 

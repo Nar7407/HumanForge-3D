@@ -15,10 +15,12 @@ import type {
   BrushMode,
   ExpressionState,
   GenerationSettings,
+  GnmAnchors,
   GroomingConfig,
   HairZoneId,
   LightingPreset,
   LoadedGlbInfo,
+  LoadedHairGlbInfo,
   PhotoSlots,
   ViewMode,
   ViewportStats,
@@ -29,6 +31,11 @@ import {
   type FaceFeatureAnchors,
   type FaceProportions,
 } from '../utils/faceFitMath';
+import { type Box3Transform, transformGnmAnchors } from '../utils/gnmAnchors';
+import {
+  applyChromaKeyMaskToRgba,
+  chromaMaskLinearVertexColor,
+} from '../utils/chromaMask';
 import { formatPolyCount } from '../utils/studioLogic';
 import { loadImageElement } from '../utils/sampleColor';
 import { exportObjectToGlb } from '../three/exportGlb';
@@ -60,6 +67,7 @@ import { buildStudioEnvironmentScene, disposeEnvironmentScene } from '../three/s
 
 export interface Viewport3DHandle {
   exportGlb: (scope: 'head' | 'hair' | 'combined', filename: string) => Promise<number>;
+  exportChromaBustGlb: (filename: string) => Promise<number>;
   captureThumbnail: () => string;
   resetCamera: () => void;
   rebuildHair: () => void;
@@ -82,6 +90,7 @@ interface Viewport3DProps {
   brushMode: BrushMode;
   brushRadius: number;
   customGlb: LoadedGlbInfo | null;
+  customHairGlb?: LoadedHairGlbInfo | null;
   onExpressionsChange: (next: ExpressionState) => void;
   onStatsChange?: (stats: ViewportStats) => void;
   onSampledHairColor?: (hex: string) => void;
@@ -186,6 +195,145 @@ function disposeCustomGlbGroup(
   }
 }
 
+/**
+ * Ensures loaded GNM .glb meshes preserve vertex colors (COLOR_0) with white base tint
+ * and preserve embedded baseColorTexture maps in Textured PBR mode.
+ */
+function normalizeGlbOriginalMaterial(mesh: THREE.Mesh) {
+  const hasVertexColors = Boolean(mesh.geometry?.getAttribute('color'));
+  const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+
+  for (const mat of mats) {
+    if (!mat) continue;
+    const std = mat as THREE.MeshStandardMaterial;
+    if (std.map) {
+      std.map.colorSpace = THREE.SRGBColorSpace;
+      std.map.needsUpdate = true;
+    }
+    if (hasVertexColors) {
+      mat.vertexColors = true;
+      if ('color' in mat && std.color instanceof THREE.Color) {
+        std.color.setHex(0xffffff);
+      }
+      if ('roughness' in std && !std.roughnessMap) {
+        std.roughness = 0.55;
+      }
+      if ('metalness' in std) {
+        std.metalness = 0.02;
+      }
+      if (mat instanceof THREE.MeshPhysicalMaterial) {
+        mat.sheen = 0.22;
+        mat.sheenRoughness = 0.68;
+        mat.sheenColor.set('#f4d2c2');
+      }
+      mat.needsUpdate = true;
+    }
+  }
+}
+
+/**
+ * Builds a temporary chroma-key (#00FF00) clone of the active head mesh where
+ * skin/neck regions are masked to green while hair, brows, beard, and eyes remain intact.
+ */
+function buildChromaKeyMaskedExportGroup(
+  sourceRoot: THREE.Object3D,
+): { group: THREE.Group; cleanup: () => void } {
+  const clone = sourceRoot.clone(true);
+  const tempDisposables: Array<{ dispose: () => void }> = [];
+
+  clone.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (!mesh.isMesh || !mesh.visible) return;
+    const geoClone = mesh.geometry.clone();
+    tempDisposables.push(geoClone);
+    mesh.geometry = geoClone;
+
+    const origMat = mesh.userData?.originalMaterial as THREE.Material | THREE.Material[] | undefined;
+    const activeMat = (Array.isArray(origMat) ? origMat[0] : origMat) ??
+      (Array.isArray(mesh.material) ? mesh.material[0] : mesh.material);
+    const std = activeMat as THREE.MeshStandardMaterial | undefined;
+
+    const colorAttr = geoClone.getAttribute('color') as THREE.BufferAttribute | undefined;
+    if (colorAttr) {
+      for (let i = 0; i < colorAttr.count; i++) {
+        const [mr, mg, mb] = chromaMaskLinearVertexColor(
+          colorAttr.getX(i),
+          colorAttr.getY(i),
+          colorAttr.getZ(i),
+        );
+        colorAttr.setXYZ(i, mr, mg, mb);
+      }
+      colorAttr.needsUpdate = true;
+      const mat = new THREE.MeshStandardMaterial({
+        vertexColors: true,
+        color: 0xffffff,
+        roughness: 0.72,
+        metalness: 0,
+      });
+      tempDisposables.push(mat);
+      mesh.material = mat;
+      return;
+    }
+
+    if (std?.map?.image) {
+      const img = std.map.image as HTMLImageElement | HTMLCanvasElement | ImageBitmap;
+      const w = Math.min(512, Number((img as { width?: number }).width) || 256);
+      const h = Math.min(512, Number((img as { height?: number }).height) || 256);
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        try {
+          ctx.drawImage(img as CanvasImageSource, 0, 0, w, h);
+          const imageData = ctx.getImageData(0, 0, w, h);
+          const masked = applyChromaKeyMaskToRgba(imageData.data);
+          ctx.putImageData(new ImageData(new Uint8ClampedArray(masked), w, h), 0, 0);
+          const maskedTex = new THREE.CanvasTexture(canvas);
+          maskedTex.colorSpace = THREE.SRGBColorSpace;
+          maskedTex.flipY = std.map.flipY;
+          maskedTex.needsUpdate = true;
+          tempDisposables.push(maskedTex);
+          const mat = new THREE.MeshStandardMaterial({
+            map: maskedTex,
+            roughness: 0.78,
+            metalness: 0,
+          });
+          tempDisposables.push(mat);
+          mesh.material = mat;
+          return;
+        } catch {
+          // Cross-origin image tainted canvas — fall back to solid chroma-key green
+        }
+      }
+    }
+
+    // Fallback for solid skin/neck meshes (keep dark hair/eyes/collar intact)
+    const isCollar = mesh.name.toLowerCase().includes('collar') || mesh.name.toLowerCase().includes('shoulder');
+    const isEye = mesh.name.toLowerCase().includes('eye');
+    if (isCollar || isEye) return;
+
+    const chromaMat = new THREE.MeshStandardMaterial({
+      color: 0x00ff00,
+      roughness: 0.78,
+      metalness: 0,
+    });
+    tempDisposables.push(chromaMat);
+    mesh.material = chromaMat;
+  });
+
+  const exportRoot = new THREE.Group();
+  exportRoot.name = 'HumanForge_ChromaKey_Bust';
+  exportRoot.add(clone);
+
+  return {
+    group: exportRoot,
+    cleanup: () => {
+      for (const d of tempDisposables) d.dispose();
+    },
+  };
+}
+
 export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function Viewport3D(
   {
     photos,
@@ -204,6 +352,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     brushMode,
     brushRadius,
     customGlb,
+    customHairGlb,
     onExpressionsChange,
     onStatsChange,
     onSampledHairColor,
@@ -294,6 +443,10 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     chromaTexture: THREE.Texture;
     currentProportions: FaceProportions;
     currentAnchors: FaceFeatureAnchors | null;
+    currentGnmAnchors: GnmAnchors | null;
+    activeGlbTransform: Box3Transform | null;
+    importedHairGroup: THREE.Group;
+    hasImportedHair: boolean;
     brushRing: THREE.Mesh;
     requestRender: () => void;
     applyViewMode: () => void;
@@ -315,6 +468,17 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
             ? api.hairGroup
             : api.characterRoot;
       return exportObjectToGlb(target, filename);
+    },
+    async exportChromaBustGlb(filename) {
+      const api = sceneApiRef.current;
+      if (!api) throw new Error('3D viewport is not initialized yet.');
+      const source = api.customGlbGroup.visible ? api.customGlbGroup : api.proceduralBustGroup;
+      const { group, cleanup } = buildChromaKeyMaskedExportGroup(source);
+      try {
+        return await exportObjectToGlb(group, filename);
+      } finally {
+        cleanup();
+      }
     },
     captureThumbnail() {
       const api = sceneApiRef.current;
@@ -555,6 +719,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       color: '#b4bcc8',
       roughness: 0.66,
       metalness: 0.04,
+      vertexColors: false,
     });
 
     const wireframeMaterial = new THREE.MeshBasicMaterial({
@@ -842,9 +1007,13 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
           | THREE.Material[]
           | undefined;
         if (mode === 'textured') {
-          if (original) mesh.material = original;
+          if (original) {
+            mesh.material = original;
+            normalizeGlbOriginalMaterial(mesh);
+          }
           mesh.visible = true;
         } else if (mode === 'clay') {
+          clayMaterial.vertexColors = false;
           mesh.material = clayMaterial;
           mesh.visible = true;
         } else if (mode === 'wireframe') {
@@ -954,12 +1123,24 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     };
 
     const rebuildHair = () => {
+      const imported = sceneApiRef.current?.importedHairGroup;
+      const hasImported = Boolean(sceneApiRef.current?.hasImportedHair && imported);
+      if (imported && imported.parent === hairGroup) {
+        hairGroup.remove(imported);
+      }
       disposeHairGroup(hairGroup);
+      if (hasImported && imported) {
+        hairGroup.add(imported);
+        imported.visible = true;
+        applyViewMode();
+        return;
+      }
       const cfg = propsRef.current.grooming;
       const props = sceneApiRef.current?.currentProportions ?? DEFAULT_FACE_PROPORTIONS;
       const anchors = sceneApiRef.current?.currentAnchors ?? null;
+      const gnmAnchors = sceneApiRef.current?.currentGnmAnchors ?? null;
       for (const zone of HAIR_ZONES) {
-        const obj = buildHairZoneObject(zone, cfg, cfg.style, props, anchors);
+        const obj = buildHairZoneObject(zone, cfg, cfg.style, props, anchors, gnmAnchors);
         if (obj) hairGroup.add(obj);
       }
       applyViewMode();
@@ -1109,6 +1290,10 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       chromaTexture,
       currentProportions: { ...DEFAULT_FACE_PROPORTIONS },
       currentAnchors: null,
+      currentGnmAnchors: null,
+      activeGlbTransform: null,
+      importedHairGroup: new THREE.Group(),
+      hasImportedHair: false,
       brushRing,
       requestRender,
       applyViewMode,
@@ -1149,6 +1334,9 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
         chromaMaterial,
       ]);
       disposeCustomGlbGroup(customGlbGroup, sharedMaterials);
+      if (sceneApiRef.current?.importedHairGroup) {
+        disposeCustomGlbGroup(sceneApiRef.current.importedHairGroup, sharedMaterials);
+      }
       disposeHairGroup(hairGroup);
       disposeSharedHairTextures();
       scene.traverse((obj) => {
@@ -1302,6 +1490,9 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     if (!customGlb) {
       api.customGlbGroup.visible = false;
       api.proceduralBustGroup.visible = true;
+      api.currentGnmAnchors = null;
+      api.activeGlbTransform = null;
+      api.rebuildHair();
       api.applyViewMode();
       api.requestRender();
       return;
@@ -1324,26 +1515,40 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       const center = box.getCenter(new THREE.Vector3());
       const maxDim = Math.max(size.x, size.y, size.z);
       const scale = Number.isFinite(maxDim) && maxDim > 1e-4 ? 1.95 / maxDim : 1;
+      const yOffset = -0.12;
 
       model.scale.setScalar(scale);
       model.position.set(
         -center.x * scale,
-        HEAD_CENTER.y - center.y * scale - 0.12,
+        HEAD_CENTER.y - center.y * scale + yOffset,
         -center.z * scale,
       );
 
       model.traverse((child) => {
         const mesh = child as THREE.Mesh;
         if (mesh.isMesh) {
+          normalizeGlbOriginalMaterial(mesh);
           mesh.userData.originalMaterial = mesh.material;
           mesh.castShadow = true;
           mesh.receiveShadow = true;
         }
       });
 
+      // Apply the exact same Box3 normalization transform into hairGroup local space
+      const boxTransform: Box3Transform = {
+        center: { x: center.x, y: center.y, z: center.z },
+        scale,
+        yOffset,
+      };
+      api.activeGlbTransform = boxTransform;
+      api.currentGnmAnchors = customGlb.anchors
+        ? transformGnmAnchors(customGlb.anchors, boxTransform)
+        : null;
+
       api.customGlbGroup.add(model);
       api.customGlbGroup.visible = true;
       api.proceduralBustGroup.visible = false;
+      api.rebuildHair();
       api.applyViewMode();
       const nextStats = api.computeStats();
       setHudStats(nextStats);
@@ -1355,6 +1560,8 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       if (cancelled) return;
       api.customGlbGroup.visible = false;
       api.proceduralBustGroup.visible = true;
+      api.currentGnmAnchors = null;
+      api.rebuildHair();
       api.applyViewMode();
       propsRef.current.onError?.(
         customGlb.source === 'backend'
@@ -1377,6 +1584,96 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       cancelled = true;
     };
   }, [customGlb]);
+
+  // Load imported Mesh2Hair .glb groom and auto-align to the active GNM head transform
+  useEffect(() => {
+    const api = sceneApiRef.current;
+    if (!api) return;
+    const sharedMaterials = new Set<THREE.Material>([
+      api.clayMaterial,
+      api.wireframeMaterial,
+      api.chromaMaterial,
+    ]);
+    disposeCustomGlbGroup(api.importedHairGroup, sharedMaterials);
+
+    if (!customHairGlb) {
+      api.hasImportedHair = false;
+      api.rebuildHair();
+      const nextStats = api.computeStats();
+      setHudStats(nextStats);
+      propsRef.current.onStatsChange?.(nextStats);
+      api.requestRender();
+      return;
+    }
+
+    let cancelled = false;
+    const loader = new GLTFLoader();
+
+    const onHairLoad = (gltf: { scene: THREE.Group }) => {
+      const model = gltf.scene;
+      if (cancelled) {
+        disposeObjectTreeResources(model, sharedMaterials);
+        return;
+      }
+
+      model.updateMatrixWorld(true);
+      const tx = api.activeGlbTransform;
+      if (tx) {
+        model.scale.setScalar(tx.scale);
+        model.position.set(
+          -tx.center.x * tx.scale,
+          -tx.center.y * tx.scale + tx.yOffset,
+          -tx.center.z * tx.scale,
+        );
+      } else {
+        const box = new THREE.Box3().setFromObject(model);
+        const size = box.getSize(new THREE.Vector3());
+        const center = box.getCenter(new THREE.Vector3());
+        const maxDim = Math.max(size.x, size.y, size.z);
+        const scale = Number.isFinite(maxDim) && maxDim > 1e-4 ? 1.55 / maxDim : 1;
+        model.scale.setScalar(scale);
+        model.position.set(-center.x * scale, 0.25 - center.y * scale, -center.z * scale);
+      }
+
+      model.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        if (mesh.isMesh) {
+          mesh.castShadow = true;
+          mesh.receiveShadow = true;
+        }
+      });
+
+      api.importedHairGroup.add(model);
+      api.hasImportedHair = true;
+      api.rebuildHair();
+      const nextStats = api.computeStats();
+      setHudStats(nextStats);
+      propsRef.current.onStatsChange?.(nextStats);
+      api.requestRender();
+    };
+
+    const onHairError = () => {
+      if (cancelled) return;
+      api.hasImportedHair = false;
+      api.rebuildHair();
+      propsRef.current.onError?.(
+        'Could not parse the imported Mesh2Hair .glb groom. Reverted to procedural hair.',
+      );
+      api.requestRender();
+    };
+
+    if (customHairGlb.buffer) {
+      loader.parse(customHairGlb.buffer.slice(0), '', onHairLoad, onHairError);
+    } else if (customHairGlb.url) {
+      loader.load(customHairGlb.url, onHairLoad, undefined, onHairError);
+    } else {
+      onHairError();
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [customHairGlb]);
 
   // Rebuild Mesh2Hair geometry on grooming config updates
   useEffect(() => {
@@ -1540,8 +1837,8 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
           <span className="text-slate-500 mr-1">TRIS</span>
           <span>{formatPolyCount(hudStats.triangles)}</span>
         </span>
-        <span aria-hidden="true" className="hidden sm:inline text-[#2b3242]">|</span>
-        <span className="hidden sm:inline">
+        <span aria-hidden="true" className="hidden xl:inline text-[#2b3242]">|</span>
+        <span className="hidden xl:inline">
           <span className="text-slate-500 mr-1">VERTS</span>
           <span>{formatPolyCount(hudStats.vertices)}</span>
         </span>

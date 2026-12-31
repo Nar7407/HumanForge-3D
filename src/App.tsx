@@ -15,6 +15,7 @@ import { Viewport3D, type Viewport3DHandle } from './components/Viewport3D';
 import { GroomingPanel } from './components/GroomingPanel';
 import { SettingsModal } from './components/SettingsModal';
 import { HistoryDrawer } from './components/HistoryDrawer';
+import { PipelineBar } from './components/PipelineBar';
 import type {
   AppSettings,
   BrushMode,
@@ -26,8 +27,11 @@ import type {
   KaggleAccount,
   LightingPreset,
   LoadedGlbInfo,
+  LoadedHairGlbInfo,
   PhotoSlots,
   PipelineStageState,
+  StudioTurnaroundViews,
+  StudioViewId,
   ToastMessage,
   ViewMode,
   ViewportStats,
@@ -37,7 +41,9 @@ import {
   DEFAULT_GENERATION_SETTINGS,
   DEFAULT_GROOMING,
   SAMPLE_PORTRAITS,
+  STUDIO_VIEW_META,
   buildBackendFetchInit,
+  createEmptyTurnaroundViews,
   createIdlePipelineStages,
   createInitialPipelineStages,
   formatBytes,
@@ -57,6 +63,7 @@ import {
   updateAccountStatus,
   validateWorkerUrl,
 } from './utils/kagglePool';
+import { parseGnmAnchorsHeader } from './utils/gnmAnchors';
 import {
   loadHistory,
   loadKaggleAccounts,
@@ -113,7 +120,14 @@ export default function App() {
     left: SAMPLE_PORTRAITS.left,
     right: SAMPLE_PORTRAITS.right,
   });
+  const [turnaroundViews, setTurnaroundViews] = useState<StudioTurnaroundViews>(() => ({
+    ...createEmptyTurnaroundViews(),
+    front: SAMPLE_PORTRAITS.front,
+    left90: SAMPLE_PORTRAITS.left,
+    right90: SAMPLE_PORTRAITS.right,
+  }));
   const [customGlb, setCustomGlb] = useState<LoadedGlbInfo | null>(null);
+  const [customHairGlb, setCustomHairGlb] = useState<LoadedHairGlbInfo | null>(null);
   const [generationSettings, setGenerationSettings] = useState<GenerationSettings>(
     DEFAULT_GENERATION_SETTINGS,
   );
@@ -157,6 +171,12 @@ export default function App() {
       if (customGlb?.url) URL.revokeObjectURL(customGlb.url);
     };
   }, [customGlb]);
+
+  useEffect(() => {
+    return () => {
+      if (customHairGlb?.url) URL.revokeObjectURL(customHairGlb.url);
+    };
+  }, [customHairGlb]);
 
   // Abort any background GPU polling on unmount
   useEffect(() => {
@@ -214,32 +234,73 @@ export default function App() {
     saveKaggleAccounts(next);
   }, []);
 
-  const handlePhotoChange = (slot: keyof PhotoSlots, dataUrl: string | null) => {
-    setPhotos((prev) => ({ ...prev, [slot]: dataUrl }));
-    if (slot === 'front' && dataUrl) {
-      setStages(createIdlePipelineStages());
+  const handleSourcePhotoChange = (dataUrl: string | null) => {
+    setPhotos((prev) => ({ ...prev, front: dataUrl }));
+    setTurnaroundViews((prev) => ({ ...prev, front: dataUrl }));
+    if (dataUrl) {
+      setStages(
+        createIdlePipelineStages().map((s) =>
+          s.id === 'views' ? { ...s, status: 'done', progress: 100 } : s,
+        ),
+      );
     }
+  };
+
+  const handleTurnaroundViewChange = (viewId: StudioViewId, dataUrl: string | null) => {
+    setTurnaroundViews((prev) => ({ ...prev, [viewId]: dataUrl }));
+    if (viewId === 'front') {
+      setPhotos((prev) => ({ ...prev, front: dataUrl }));
+    } else if (viewId === 'left90') {
+      setPhotos((prev) => ({ ...prev, left: dataUrl }));
+    } else if (viewId === 'right90') {
+      setPhotos((prev) => ({ ...prev, right: dataUrl }));
+    }
+  };
+
+  const handleGenerateTurnaround = () => {
+    pushToast(
+      'info',
+      'AI 6-view turnaround generation requires a paid Gemini API key (gemini-3.1-flash-lite-image). Upload or replace views manually in the 6 cards.',
+      6500,
+    );
+  };
+
+  const handleRegenerateView = (viewId: StudioViewId) => {
+    const meta = STUDIO_VIEW_META.find((m) => m.id === viewId);
+    pushToast(
+      'info',
+      `AI regeneration for ${meta?.badge ?? viewId} requires a paid Gemini API key. Click Replace to upload your own reference photo.`,
+      5500,
+    );
   };
 
   const handleLoadSample = () => {
     if (customGlb?.url) URL.revokeObjectURL(customGlb.url);
+    if (customHairGlb?.url) URL.revokeObjectURL(customHairGlb.url);
     setCustomGlb(null);
+    setCustomHairGlb(null);
     setPhotos({
       front: SAMPLE_PORTRAITS.front,
       left: SAMPLE_PORTRAITS.left,
       right: SAMPLE_PORTRAITS.right,
     });
+    setTurnaroundViews({
+      ...createEmptyTurnaroundViews(),
+      front: SAMPLE_PORTRAITS.front,
+      left90: SAMPLE_PORTRAITS.left,
+      right90: SAMPLE_PORTRAITS.right,
+    });
     setGrooming(DEFAULT_GROOMING);
     setShowLandmarks(true);
     setStages(createInitialPipelineStages());
     setGenerationVersion((v) => v + 1);
-    showInfo('Loaded 3-angle sample photogrammetry portrait.');
+    showInfo('Loaded sample studio portrait references.');
   };
 
   const handleUploadGlb = (file: File) => {
     if (customGlb?.url) URL.revokeObjectURL(customGlb.url);
     const url = URL.createObjectURL(file);
-    setCustomGlb({ name: file.name, sizeBytes: file.size, url });
+    setCustomGlb({ name: file.name, sizeBytes: file.size, url, source: 'upload' });
     setBanner(null);
     showInfo(`Loaded ${file.name} (${formatBytes(file.size)}) for Mesh2Hair grooming.`);
   };
@@ -248,6 +309,38 @@ export default function App() {
     if (customGlb?.url) URL.revokeObjectURL(customGlb.url);
     setCustomGlb(null);
   };
+
+  const handleImportHairGlb = (file: File) => {
+    if (customHairGlb?.url) URL.revokeObjectURL(customHairGlb.url);
+    const url = URL.createObjectURL(file);
+    setCustomHairGlb({ name: file.name, sizeBytes: file.size, url });
+    setBanner(null);
+    showInfo(
+      `Imported hair groom ${file.name} (${formatBytes(file.size)}) aligned to head root.`,
+    );
+  };
+
+  const handleClearHairGlb = () => {
+    if (customHairGlb?.url) URL.revokeObjectURL(customHairGlb.url);
+    setCustomHairGlb(null);
+    showInfo('Restored procedural Mesh2Hair preview.');
+  };
+
+  const handleHealthCheckSuccess = useCallback((normalizedUrl: string) => {
+    setGpuState((prev) => ({
+      phase: 'live',
+      accountId: prev.accountId,
+      username: prev.username,
+      elapsedSec: 0,
+    }));
+    const nextSettings: AppSettings = {
+      ...settingsRef.current,
+      backendUrl: normalizedUrl,
+    };
+    setSettings(nextSettings);
+    settingsRef.current = nextSettings;
+    saveSettings(nextSettings);
+  }, []);
 
   const handleSaveSettings = (next: AppSettings) => {
     setSettings(next);
@@ -588,7 +681,8 @@ export default function App() {
   };
 
   const handleGenerate = async () => {
-    if (!photos.front || isGenerating) return;
+    const activeFront = turnaroundViews.front ?? photos.front;
+    if (!activeFront || isGenerating) return;
     setBanner(null);
     setIsGenerating(true);
     const token = ++runIdRef.current;
@@ -602,12 +696,14 @@ export default function App() {
         }
 
         const progressMsg =
-          'Uploading photo → Running GLR v4 landmarks → Fitting GNM v4 3D mesh...';
+          'Uploading views → GLR v4 landmarks → GNM v4 fit → 360° texture bake...';
         setLiveProgressText(progressMsg);
         setStages((prev) =>
-          prev.map((s) =>
-            s.id === 'glr' ? { ...s, status: 'running', progress: 35 } : s,
-          ),
+          prev.map((s) => {
+            if (s.id === 'views') return { ...s, status: 'done', progress: 100 };
+            if (s.id === 'glr') return { ...s, status: 'running', progress: 40 };
+            return s;
+          }),
         );
 
         const controller = new AbortController();
@@ -616,7 +712,7 @@ export default function App() {
           if (runIdRef.current !== token) return;
           setStages((prev) =>
             prev.map((s) => {
-              if (s.id === 'glr') return { ...s, status: 'done', progress: 100 };
+              if (s.id === 'views' || s.id === 'glr') return { ...s, status: 'done', progress: 100 };
               if (s.id === 'gnm') return { ...s, status: 'running', progress: 65 };
               return s;
             }),
@@ -628,9 +724,19 @@ export default function App() {
 
         try {
           const form = new FormData();
-          const frontBlob = await (await fetch(photos.front)).blob();
-          const ext = frontBlob.type.includes('png') ? 'png' : 'jpg';
-          form.append('file', frontBlob, `front.${ext}`);
+          const frontBlob = await (await fetch(activeFront)).blob();
+          const frontExt = frontBlob.type.includes('png') ? 'png' : 'jpg';
+          form.append('file', frontBlob, `front.${frontExt}`);
+
+          // Append all available 6-view turnaround images alongside backward-compatible `file`
+          for (const meta of STUDIO_VIEW_META) {
+            const viewSrc = turnaroundViews[meta.id];
+            if (!viewSrc) continue;
+            const blob =
+              meta.id === 'front' ? frontBlob : await (await fetch(viewSrc)).blob();
+            const ext = blob.type.includes('png') ? 'png' : 'jpg';
+            form.append(meta.formField, blob, `${meta.id}.${ext}`);
+          }
 
           const res = await fetch(
             reconstructUrl,
@@ -652,6 +758,7 @@ export default function App() {
             throw tunnelErr;
           }
 
+          const gnmAnchors = parseGnmAnchorsHeader(res.headers.get('X-GNM-Anchors'));
           const arrayBuffer = await res.arrayBuffer();
           if (!isValidGlbBuffer(arrayBuffer)) {
             throw new Error(
@@ -665,7 +772,25 @@ export default function App() {
             sizeBytes: arrayBuffer.byteLength,
             buffer: arrayBuffer,
             source: 'backend',
+            anchors: gnmAnchors,
           });
+          // Default facial hair overlays OFF initially on live GNM meshes so photo-projected
+          // brows/mustache/stubble render cleanly without double-layering
+          setGrooming((prev) => ({
+            ...prev,
+            zones: {
+              ...prev.zones,
+              eyebrows: false,
+              mustache: false,
+              stubble: false,
+            },
+          }));
+          setGpuState((prev) => ({
+            phase: 'live',
+            accountId: prev.accountId,
+            username: prev.username,
+            elapsedSec: 0,
+          }));
           setStages(createInitialPipelineStages());
           setShowLandmarks(true);
           showInfo(
@@ -711,18 +836,18 @@ export default function App() {
         }
       }
 
-      // Standalone 4-stage pipeline simulation
+      // Standalone 7-step pipeline simulation
       setShowLandmarks(true);
-      if (!(await animateStage('glr', 420, token))) return;
-
-      if (!(await animateStage('gnm', 480, token))) return;
+      if (!(await animateStage('views', 240, token))) return;
+      if (!(await animateStage('glr', 360, token))) return;
+      if (!(await animateStage('gnm', 420, token))) return;
+      if (!(await animateStage('texture', 380, token))) return;
       setGenerationVersion((v) => v + 1);
-
-      if (!(await animateStage('chroma', 380, token))) return;
-
-      if (!(await animateStage('mesh2hair', 460, token))) return;
+      if (!(await animateStage('chroma', 300, token))) return;
+      if (!(await animateStage('mesh2hair', 380, token))) return;
       viewportRef.current?.rebuildHair();
-      showInfo('Standalone 4-stage reconstruction complete.');
+      if (!(await animateStage('assembly', 240, token))) return;
+      showInfo('Standalone 7-step reconstruction complete.');
     } catch (err) {
       const message =
         err instanceof Error
@@ -795,6 +920,20 @@ export default function App() {
     }
   };
 
+  const handleExportChromaBust = async () => {
+    if (!viewportRef.current || isExporting) return;
+    setIsExporting('chroma');
+    try {
+      const filename = 'humanforge-chroma-key-bust.glb';
+      const bytes = await viewportRef.current.exportChromaBustGlb(filename);
+      showInfo(`Exported chroma-key bust ${filename} (${formatBytes(bytes)}).`);
+    } catch (err) {
+      showError(err instanceof Error ? err.message : 'Chroma-key bust export failed.');
+    } finally {
+      setIsExporting(null);
+    }
+  };
+
   const handleSaveHistory = () => {
     const thumb = viewportRef.current?.captureThumbnail() ?? '';
     const entry: HistoryCharacter = {
@@ -804,6 +943,7 @@ export default function App() {
       thumbnail: thumb,
       mode: settings.mode,
       photos,
+      turnaroundViews,
       grooming,
       expressions,
       viewMode,
@@ -821,6 +961,14 @@ export default function App() {
 
   const handleLoadHistoryItem = (item: HistoryCharacter) => {
     setPhotos(item.photos);
+    setTurnaroundViews(
+      item.turnaroundViews ?? {
+        ...createEmptyTurnaroundViews(),
+        front: item.photos.front,
+        left90: item.photos.left,
+        right90: item.photos.right,
+      },
+    );
     setGrooming(item.grooming);
     setExpressions(item.expressions);
     setViewMode(item.viewMode);
@@ -889,16 +1037,18 @@ export default function App() {
             {gpuState.phase === 'live' ? (
               <>
                 <span className="font-medium">
-                  Live GPU (@{gpuState.username ?? 'backend'})
+                  {gpuState.username ? `Live GPU (@${gpuState.username})` : 'Live GPU Connected'}
                 </span>
-                <button
-                  type="button"
-                  onClick={handleSwitchAccount}
-                  className="ml-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-[10px] font-semibold text-emerald-200 cursor-pointer"
-                >
-                  <RefreshCw className="w-2.5 h-2.5" aria-hidden="true" />
-                  <span>Switch Account</span>
-                </button>
+                {gpuState.username && (
+                  <button
+                    type="button"
+                    onClick={handleSwitchAccount}
+                    className="ml-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-[10px] font-semibold text-emerald-200 cursor-pointer"
+                  >
+                    <RefreshCw className="w-2.5 h-2.5" aria-hidden="true" />
+                    <span>Switch Account</span>
+                  </button>
+                )}
               </>
             ) : gpuState.phase === 'booting' ? (
               <span className="font-mono tabular-nums">
@@ -970,13 +1120,15 @@ export default function App() {
             }`}
           >
             {gpuState.phase === 'live'
-              ? `Live GPU (@${gpuState.username ?? 'backend'})`
+              ? gpuState.username
+                ? `Live GPU (@${gpuState.username})`
+                : 'Live GPU Connected'
               : gpuState.phase === 'booting'
                 ? `Booting on @${gpuState.username}... (${formatElapsedTime(gpuState.elapsedSec)})`
                 : 'Offline (Preview Mode)'}
           </span>
         </div>
-        {gpuState.phase === 'live' && (
+        {gpuState.phase === 'live' && gpuState.username && (
           <button
             type="button"
             onClick={handleSwitchAccount}
@@ -1028,12 +1180,16 @@ export default function App() {
       )}
 
       {/* Three-Panel Desktop Studio / Responsive Stacked Mobile Layout */}
-      <main className="flex-1 min-h-0 flex flex-col lg:grid lg:grid-cols-[296px_1fr_296px]">
-        {/* Left Panel: Input & Pipeline */}
-        <div className="order-2 lg:order-1 lg:min-h-0 lg:overflow-hidden">
+      <main className="flex-1 min-h-0 flex flex-col lg:grid lg:grid-cols-[300px_minmax(0,1fr)_288px]">
+        {/* Left Panel: 6-View Studio Reference & Pipeline */}
+        <div className="order-2 lg:order-1 min-w-0 lg:min-h-0 lg:overflow-hidden">
           <PhotoUploadPanel
-            photos={photos}
-            onPhotoChange={handlePhotoChange}
+            sourcePhoto={photos.front}
+            onSourcePhotoChange={handleSourcePhotoChange}
+            turnaroundViews={turnaroundViews}
+            onTurnaroundViewChange={handleTurnaroundViewChange}
+            onGenerateTurnaround={handleGenerateTurnaround}
+            onRegenerateView={handleRegenerateView}
             onLoadSample={handleLoadSample}
             customGlb={customGlb}
             onUploadGlb={handleUploadGlb}
@@ -1057,39 +1213,43 @@ export default function App() {
           />
         </div>
 
-        {/* Center Viewport: Interactive Three.js Canvas */}
+        {/* Center Viewport: 7-Step Pipeline Bar + Interactive Three.js Canvas */}
         <section
           aria-label="3D Human Viewport"
-          className="order-1 lg:order-2 h-[460px] lg:h-auto lg:min-h-0 border-b lg:border-b-0 border-[#1F2430]"
+          className="order-1 lg:order-2 min-w-0 flex flex-col h-[500px] lg:h-auto lg:min-h-0 overflow-hidden border-b lg:border-b-0 border-[#1F2430]"
         >
-          <Viewport3D
-            ref={viewportRef}
-            photos={photos}
-            generationVersion={generationVersion}
-            generationSettings={generationSettings}
-            grooming={grooming}
-            expressions={expressions}
-            viewMode={viewMode}
-            onViewModeChange={setViewMode}
-            lightingPreset={lightingPreset}
-            onLightingPresetChange={setLightingPreset}
-            autoRotate={autoRotate}
-            onAutoRotateChange={setAutoRotate}
-            showGrid={showGrid}
-            onShowGridChange={setShowGrid}
-            brushMode={brushMode}
-            brushRadius={brushRadius}
-            customGlb={customGlb}
-            onExpressionsChange={setExpressions}
-            onStatsChange={setViewportStats}
-            onSampledHairColor={handleSampledHairColor}
-            onFaceAnalysis={setFaceAnalysis}
-            onError={showError}
-          />
+          <PipelineBar stages={stages} />
+          <div className="flex-1 min-h-0 relative">
+            <Viewport3D
+              ref={viewportRef}
+              photos={photos}
+              generationVersion={generationVersion}
+              generationSettings={generationSettings}
+              grooming={grooming}
+              expressions={expressions}
+              viewMode={viewMode}
+              onViewModeChange={setViewMode}
+              lightingPreset={lightingPreset}
+              onLightingPresetChange={setLightingPreset}
+              autoRotate={autoRotate}
+              onAutoRotateChange={setAutoRotate}
+              showGrid={showGrid}
+              onShowGridChange={setShowGrid}
+              brushMode={brushMode}
+              brushRadius={brushRadius}
+              customGlb={customGlb}
+              customHairGlb={customHairGlb}
+              onExpressionsChange={setExpressions}
+              onStatsChange={setViewportStats}
+              onSampledHairColor={handleSampledHairColor}
+              onFaceAnalysis={setFaceAnalysis}
+              onError={showError}
+            />
+          </div>
         </section>
 
-        {/* Right Panel: Mesh2Hair Grooming & Export */}
-        <div className="order-3 lg:min-h-0 lg:overflow-hidden">
+        {/* Right Panel: Mesh2Hair Grooming & Bridge */}
+        <div className="order-3 min-w-0 lg:min-h-0 lg:overflow-hidden">
           <GroomingPanel
             grooming={grooming}
             onGroomingChange={setGrooming}
@@ -1105,6 +1265,10 @@ export default function App() {
             hasFrontPhoto={Boolean(photos.front)}
             isExporting={isExporting}
             onExport={(scope) => void handleExport(scope)}
+            onExportChromaBust={() => void handleExportChromaBust()}
+            customHairGlb={customHairGlb}
+            onImportHairGlb={handleImportHairGlb}
+            onClearHairGlb={handleClearHairGlb}
             onSaveHistory={handleSaveHistory}
           />
         </div>
@@ -1117,6 +1281,7 @@ export default function App() {
         onKaggleAccountsChange={commitKaggleAccounts}
         onClose={() => setSettingsOpen(false)}
         onSave={handleSaveSettings}
+        onHealthCheckSuccess={handleHealthCheckSuccess}
       />
 
       <HistoryDrawer

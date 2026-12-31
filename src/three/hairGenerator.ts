@@ -1,11 +1,19 @@
 import * as THREE from 'three';
-import type { BrushMode, GroomingConfig, HairStyleType, HairZoneId } from '../types/studio';
+import type {
+  BrushMode,
+  GnmAnchors,
+  GroomingConfig,
+  HairStyleType,
+  HairZoneId,
+  Vec3Point,
+} from '../types/studio';
 import {
   DEFAULT_FACE_PROPORTIONS,
   landmarkToHeadAngles,
   type FaceFeatureAnchors,
   type FaceProportions,
 } from '../utils/faceFitMath';
+import { computeGnmHeadMetrics, samplePolyline } from '../utils/gnmAnchors';
 import { computeBrushDisplacement, computeBrushFalloff } from '../utils/studioLogic';
 import { buildScalpCapGeometry, sampleHeadSurface } from './headGeometry';
 
@@ -252,12 +260,318 @@ export function getSharedHairTextures(): HairTexturePair {
   return cachedHairTextures;
 }
 
+function estimateOutwardNormal(p: Vec3Point, refCenter: Vec3Point, frontBias = 0.25): THREE.Vector3 {
+  const n = new THREE.Vector3(p.x - refCenter.x, (p.y - refCenter.y) * 0.45, p.z - refCenter.z + frontBias);
+  if (n.lengthSq() < 1e-6) n.set(0, 0, 1);
+  return n.normalize();
+}
+
+function buildGnmScalpCapGeometry(gnm: GnmAnchors): THREE.BufferGeometry {
+  const m = computeGnmHeadMetrics(gnm);
+  const segU = 32;
+  const segV = 16;
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+
+  const frontMaxTheta = Math.max(
+    0.32,
+    Math.acos(Math.max(-0.85, Math.min(0.95, (m.hairlineY - m.center.y) / m.radiusY))),
+  );
+
+  for (let iv = 0; iv <= segV; iv++) {
+    const v = iv / segV; // 0 = crown, 1 = hairline
+    for (let iu = 0; iu <= segU; iu++) {
+      const u = iu / segU;
+      const phi = (u - 0.5) * Math.PI * 2;
+      const absP = Math.abs(phi);
+      const maxTheta =
+        absP < 0.78
+          ? frontMaxTheta
+          : absP < 1.55
+            ? frontMaxTheta + ((absP - 0.78) / 0.77) * 0.48
+            : Math.min(1.52, frontMaxTheta + 0.48 + ((absP - 1.55) / 1.59) * 0.14);
+      const theta = 0.03 + v * Math.max(0.28, maxTheta - 0.03);
+
+      const sinT = Math.sin(theta);
+      const cosT = Math.cos(theta);
+      const sinP = Math.sin(phi);
+      const cosP = Math.cos(phi);
+      const pad = 1.045;
+
+      positions.push(
+        m.center.x + m.radiusX * pad * sinT * sinP,
+        m.center.y + m.radiusY * pad * cosT,
+        m.center.z + m.radiusZ * pad * sinT * cosP,
+      );
+      uvs.push(u, 1 - v);
+    }
+  }
+
+  for (let iv = 0; iv < segV; iv++) {
+    for (let iu = 0; iu < segU; iu++) {
+      const a = iv * (segU + 1) + iu;
+      const b = a + 1;
+      const c = a + (segU + 1);
+      const d = c + 1;
+      indices.push(a, c, b);
+      indices.push(b, c, d);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function generateGnmAnchoredStrands(
+  zone: HairZoneId,
+  cfg: GroomingConfig,
+  gnm: GnmAnchors,
+): StrandDef[] {
+  const strands: StrandDef[] = [];
+  const rand = seededRandom(
+    zone === 'headHair' ? 1101 : zone === 'eyebrows' ? 1202 : zone === 'beard' ? 1303 : zone === 'mustache' ? 1404 : 1505,
+  );
+  const density = cfg.density;
+  const lenScale = cfg.length;
+  const vol = cfg.volume;
+  const metrics = computeGnmHeadMetrics(gnm);
+  const unitScale = metrics.headHeight / 1.45;
+  const faceRef: Vec3Point = {
+    x: metrics.center.x,
+    y: (metrics.browTopY + metrics.chinY) * 0.5,
+    z: metrics.center.z,
+  };
+
+  if (zone === 'headHair') {
+    const count = Math.round(280 + density * 300);
+    const frontMaxTheta = Math.max(
+      0.38,
+      Math.acos(Math.max(-0.9, Math.min(0.95, (metrics.hairlineY - metrics.center.y) / metrics.radiusY))),
+    );
+    for (let i = 0; i < count; i++) {
+      const u = rand();
+      const v = rand();
+      const phi = (u - 0.5) * Math.PI * 2;
+      const absP = Math.abs(phi);
+
+      const hairlineTheta =
+        absP < 0.78
+          ? frontMaxTheta
+          : absP < 1.55
+            ? frontMaxTheta + ((absP - 0.78) / 0.77) * 0.46
+            : Math.min(1.52, frontMaxTheta + 0.46 + ((absP - 1.55) / 1.59) * 0.14);
+
+      const theta = 0.04 + Math.pow(v, 0.74) * Math.max(0.26, hairlineTheta - 0.04);
+      const sinT = Math.sin(theta);
+      const cosT = Math.cos(theta);
+      const sinP = Math.sin(phi);
+      const cosP = Math.cos(phi);
+
+      const rootPt = new THREE.Vector3(
+        metrics.center.x + metrics.radiusX * sinT * sinP,
+        metrics.center.y + metrics.radiusY * cosT,
+        metrics.center.z + metrics.radiusZ * sinT * cosP,
+      );
+      const norm = new THREE.Vector3(
+        (sinT * sinP) / metrics.radiusX,
+        cosT / metrics.radiusY,
+        (sinT * cosP) / metrics.radiusZ,
+      ).normalize();
+
+      const layerRoll = rand();
+      const layer: 0 | 1 | 2 = layerRoll < 0.4 ? 0 : layerRoll < 0.78 ? 1 : 2;
+      const isTop = theta < frontMaxTheta + 0.12 || absP < 1.18;
+      const dir = new THREE.Vector3();
+      if (isTop) {
+        const sideSign = phi > -0.22 ? 1 : -1;
+        dir.set(sideSign * 0.34, 0.18 + vol * 0.08, -0.88 + (rand() - 0.5) * 0.18);
+      } else {
+        dir.set(Math.sin(phi) * 0.14, -0.88, -0.44 - (absP / Math.PI) * 0.12);
+      }
+      const nd = dir.dot(norm);
+      dir.addScaledVector(norm, -nd + (isTop ? 0.22 : 0.12)).normalize();
+
+      // Outward hairline clearance so ribbons never clip straight through the forehead
+      const lift = (layer === 0 ? 0.036 : layer === 1 ? 0.048 : 0.062) * unitScale;
+      const length =
+        (isTop ? 0.24 + rand() * 0.14 : 0.19 + rand() * 0.13) *
+        unitScale *
+        (layer === 0 ? 0.92 : layer === 2 ? 1.1 : 1.0) *
+        lenScale;
+      const width =
+        (0.14 + rand() * 0.07) *
+        unitScale *
+        (layer === 0 ? 1.18 : layer === 2 ? 0.84 : 1.0) *
+        (0.8 + vol * 0.26);
+
+      strands.push({
+        root: rootPt.addScaledVector(norm, lift),
+        normal: norm,
+        dir,
+        length,
+        width,
+        curlFreq: 1.1 + rand() * 1.1,
+        curlPhase: rand() * Math.PI * 2,
+        colorScale: layer === 0 ? 0.84 + rand() * 0.18 : layer === 1 ? 1.0 + rand() * 0.24 : 1.16 + rand() * 0.3,
+        layer,
+      });
+    }
+    return strands;
+  }
+
+  if (zone === 'eyebrows') {
+    const curves: Vec3Point[][] = [];
+    if (gnm.leftBrow.length >= 2) curves.push(gnm.leftBrow);
+    if (gnm.rightBrow.length >= 2) curves.push(gnm.rightBrow);
+    if (curves.length === 0) return strands;
+
+    const countPerSide = Math.round(28 + density * 24);
+    for (const curve of curves) {
+      for (let i = 0; i < countPerSide; i++) {
+        const t = i / Math.max(1, countPerSide - 1);
+        const { point, tangent } = samplePolyline(curve, t);
+        const norm = estimateOutwardNormal(point, faceRef, 0.22);
+        const dir = new THREE.Vector3(tangent.x, tangent.y, tangent.z).normalize();
+        const nd = dir.dot(norm);
+        dir.addScaledVector(norm, -nd + 0.05).normalize();
+
+        const root = new THREE.Vector3(
+          point.x,
+          point.y + (rand() - 0.5) * 0.012 * unitScale,
+          point.z,
+        ).addScaledVector(norm, 0.01 * unitScale);
+
+        strands.push({
+          root,
+          normal: norm,
+          dir,
+          length: (0.045 + rand() * 0.02) * unitScale * Math.min(1.15, 0.72 + lenScale * 0.28),
+          width: (0.028 + rand() * 0.012) * unitScale,
+          curlFreq: 0.8,
+          curlPhase: rand() * Math.PI * 2,
+          colorScale: 0.95 + rand() * 0.25,
+          layer: 1,
+        });
+      }
+    }
+    return strands;
+  }
+
+  if (zone === 'mustache') {
+    const mc = gnm.mustacheCenter;
+    const ml = gnm.mouthLeft;
+    const mr = gnm.mouthRight;
+    if (!mc && !ml && !mr) return strands;
+
+    const pLeft = ml ?? { x: (mc?.x ?? 0) - 0.14 * unitScale, y: (mc?.y ?? 0) - 0.03 * unitScale, z: mc?.z ?? 0.4 };
+    const pRight = mr ?? { x: (mc?.x ?? 0) + 0.14 * unitScale, y: (mc?.y ?? 0) - 0.03 * unitScale, z: mc?.z ?? 0.4 };
+    const pMid = mc ?? {
+      x: (pLeft.x + pRight.x) * 0.5,
+      y: Math.max(pLeft.y, pRight.y) + 0.045 * unitScale,
+      z: Math.max(pLeft.z, pRight.z) + 0.03 * unitScale,
+    };
+
+    // Anchor mustache strictly between mouthLeft, mustacheCenter, and mouthRight
+    const count = Math.round(30 + density * 28);
+    for (let i = 0; i < count; i++) {
+      const t = (i + rand() * 0.35) / count;
+      const omt = 1 - t;
+      const pt: Vec3Point = {
+        x: omt * omt * pLeft.x + 2 * omt * t * pMid.x + t * t * pRight.x,
+        y: omt * omt * (pLeft.y + 0.02 * unitScale) + 2 * omt * t * pMid.y + t * t * (pRight.y + 0.02 * unitScale),
+        z: omt * omt * pLeft.z + 2 * omt * t * pMid.z + t * t * pRight.z,
+      };
+      const norm = estimateOutwardNormal(pt, faceRef, 0.25);
+      const sideSign = pt.x >= pMid.x ? 1 : -1;
+      const dir = new THREE.Vector3(sideSign * 0.62, -0.76, 0.1).normalize();
+      const nd = dir.dot(norm);
+      dir.addScaledVector(norm, -nd + 0.08).normalize();
+
+      strands.push({
+        root: new THREE.Vector3(pt.x, pt.y + (rand() - 0.5) * 0.008 * unitScale, pt.z).addScaledVector(
+          norm,
+          0.01 * unitScale,
+        ),
+        normal: norm,
+        dir,
+        length: (0.042 + rand() * 0.02) * unitScale * (0.68 + lenScale * 0.34),
+        width: (0.03 + rand() * 0.014) * unitScale,
+        curlFreq: 1.05,
+        curlPhase: rand() * Math.PI * 2,
+        colorScale: 0.94 + rand() * 0.28,
+        layer: 1,
+      });
+    }
+    return strands;
+  }
+
+  // Beard or Stubble: strictly along jawContour and chin (never dropping onto neck/shoulders)
+  const jawPts: Vec3Point[] =
+    gnm.jawContour.length >= 2
+      ? gnm.jawContour
+      : gnm.chin
+        ? [
+            { x: gnm.chin.x - 0.22 * unitScale, y: gnm.chin.y + 0.12 * unitScale, z: gnm.chin.z - 0.06 * unitScale },
+            gnm.chin,
+            { x: gnm.chin.x + 0.22 * unitScale, y: gnm.chin.y + 0.12 * unitScale, z: gnm.chin.z - 0.06 * unitScale },
+          ]
+        : [];
+  if (jawPts.length < 2) return strands;
+
+  const isBeard = zone === 'beard';
+  const minAllowedY = metrics.chinY - 0.015 * metrics.headHeight;
+  const count = isBeard ? Math.round(140 + density * 150) : Math.round(120 + density * 130);
+
+  for (let i = 0; i < count; i++) {
+    const t = rand();
+    const { point } = samplePolyline(jawPts, t);
+    const upOffset = (isBeard ? 0.075 : 0.055) * unitScale * rand();
+    const pt: Vec3Point = {
+      x: point.x,
+      y: Math.max(minAllowedY, point.y + upOffset),
+      z: point.z,
+    };
+    const norm = estimateOutwardNormal(pt, faceRef, 0.18);
+    const dir = new THREE.Vector3(norm.x * 0.12, -0.94, norm.z * 0.14).normalize();
+    const nd = dir.dot(norm);
+    dir.addScaledVector(norm, -nd + (isBeard ? 0.09 : 0.06)).normalize();
+
+    strands.push({
+      root: new THREE.Vector3(pt.x, pt.y, pt.z).addScaledVector(
+        norm,
+        (isBeard ? 0.011 : 0.008) * unitScale,
+      ),
+      normal: norm,
+      dir,
+      length: isBeard
+        ? (0.085 + rand() * 0.075) * unitScale * Math.min(1.2, 0.72 + lenScale * 0.48)
+        : (0.024 + rand() * 0.014) * unitScale * Math.max(0.75, lenScale * 0.62),
+      width: (isBeard ? 0.062 + rand() * 0.032 : 0.028 + rand() * 0.014) * unitScale,
+      curlFreq: isBeard ? 1.6 + rand() * 1.4 : 1.0,
+      curlPhase: rand() * Math.PI * 2,
+      colorScale: 0.92 + rand() * 0.28,
+      layer: isBeard && rand() < 0.5 ? 0 : 1,
+    });
+  }
+
+  return strands;
+}
+
 function generateZoneStrands(
   zone: HairZoneId,
   cfg: GroomingConfig,
   proportions: FaceProportions,
   anchors?: FaceFeatureAnchors | null,
+  gnmAnchors?: GnmAnchors | null,
 ): StrandDef[] {
+  if (gnmAnchors) {
+    return generateGnmAnchoredStrands(zone, cfg, gnmAnchors);
+  }
   const strands: StrandDef[] = [];
   const rand = seededRandom(
     zone === 'headHair' ? 101 : zone === 'eyebrows' ? 202 : zone === 'beard' ? 303 : zone === 'mustache' ? 404 : 505,
@@ -694,9 +1008,10 @@ export function buildHairZoneObject(
   style: HairStyleType,
   proportions: FaceProportions = DEFAULT_FACE_PROPORTIONS,
   anchors?: FaceFeatureAnchors | null,
+  gnmAnchors?: GnmAnchors | null,
 ): THREE.Object3D | null {
   if (!cfg.zones[zone]) return null;
-  const strands = generateZoneStrands(zone, cfg, proportions, anchors);
+  const strands = generateZoneStrands(zone, cfg, proportions, anchors, gnmAnchors);
   if (strands.length === 0) return null;
 
   if (style === 'strands') {
@@ -734,7 +1049,9 @@ export function buildHairZoneObject(
 
   if (zone === 'headHair') {
     // 1. Subtle soft feathered scalp base cap underneath hair cards
-    const capGeo = buildScalpCapGeometry(proportions);
+    const capGeo = gnmAnchors
+      ? buildGnmScalpCapGeometry(gnmAnchors)
+      : buildScalpCapGeometry(proportions);
     const capMat = new THREE.MeshStandardMaterial({
       color: new THREE.Color(cfg.color).multiplyScalar(0.84),
       alphaMap: textures.scalpAlpha,

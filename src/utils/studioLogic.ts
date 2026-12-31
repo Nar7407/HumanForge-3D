@@ -69,33 +69,140 @@ export const HAIR_COLOR_SWATCHES: Array<{ label: string; hex: string }> = [
   { label: 'Silver Gray', hex: '#8b8f96' },
 ];
 
+export const STUDIO_VIEW_META: Array<{
+  id: 'front' | 'left45' | 'right45' | 'left90' | 'right90' | 'back180';
+  badge: string;
+  label: string;
+  formField:
+    | 'views_front'
+    | 'views_left45'
+    | 'views_right45'
+    | 'views_left90'
+    | 'views_right90'
+    | 'views_back180';
+  promptAngle: string;
+}> = [
+  {
+    id: 'front',
+    badge: 'FRONT 0°',
+    label: 'Front',
+    formField: 'views_front',
+    promptAngle: 'straight-on front portrait (0 degrees)',
+  },
+  {
+    id: 'left45',
+    badge: '3/4 LEFT -45°',
+    label: '3/4 Left',
+    formField: 'views_left45',
+    promptAngle: 'three-quarter left profile (-45 degrees)',
+  },
+  {
+    id: 'right45',
+    badge: '3/4 RIGHT +45°',
+    label: '3/4 Right',
+    formField: 'views_right45',
+    promptAngle: 'three-quarter right profile (+45 degrees)',
+  },
+  {
+    id: 'left90',
+    badge: 'SIDE LEFT -90°',
+    label: 'Side Left',
+    formField: 'views_left90',
+    promptAngle: 'pure left side profile (-90 degrees)',
+  },
+  {
+    id: 'right90',
+    badge: 'SIDE RIGHT +90°',
+    label: 'Side Right',
+    formField: 'views_right90',
+    promptAngle: 'pure right side profile (+90 degrees)',
+  },
+  {
+    id: 'back180',
+    badge: 'BACK 180°',
+    label: 'Back',
+    formField: 'views_back180',
+    promptAngle: 'rear view of the head and back hair (180 degrees)',
+  },
+];
+
+export function createEmptyTurnaroundViews() {
+  return {
+    front: null as string | null,
+    left45: null as string | null,
+    right45: null as string | null,
+    left90: null as string | null,
+    right90: null as string | null,
+    back180: null as string | null,
+  };
+}
+
+export function countCapturedViews(views: Record<string, string | null>): number {
+  return STUDIO_VIEW_META.reduce((acc, meta) => (views[meta.id] ? acc + 1 : acc), 0);
+}
+
 export function createInitialPipelineStages(): PipelineStageState[] {
   return [
     {
+      id: 'views',
+      stepNumber: 1,
+      label: '6-View Studio Refs',
+      shortLabel: '6-View Refs',
+      detail: 'Capture or replace 360° turnaround portraits',
+      status: 'done',
+      progress: 100,
+    },
+    {
       id: 'glr',
+      stepNumber: 2,
       label: 'GLR v4 Landmarks',
-      detail: 'Regress dense 2D facial topology & pose',
+      shortLabel: 'GLR v4 Landmarks',
+      detail: 'Regress dense 2D/3D facial topology & pose',
       status: 'done',
       progress: 100,
     },
     {
       id: 'gnm',
+      stepNumber: 3,
       label: 'GNM v4 Parametric Fit',
-      detail: 'Fit anatomical bust & project multi-angle UV',
+      shortLabel: 'GNM v4 Fit',
+      detail: 'Fit anatomical head & neck base mesh',
+      status: 'done',
+      progress: 100,
+    },
+    {
+      id: 'texture',
+      stepNumber: 4,
+      label: '360° Texture Bake',
+      shortLabel: '360° Texture',
+      detail: 'Project multi-angle UV albedo & micro-detail',
       status: 'done',
       progress: 100,
     },
     {
       id: 'chroma',
-      label: 'Chroma-Key UV Masking',
-      detail: 'Isolate skin mask & scalp anchor regions',
+      stepNumber: 5,
+      label: 'Chroma-Key Mask',
+      shortLabel: 'Chroma Mask',
+      detail: 'Isolate skin/neck mask & scalp anchors',
       status: 'done',
       progress: 100,
     },
     {
       id: 'mesh2hair',
+      stepNumber: 6,
       label: 'Mesh2Hair Grooming',
-      detail: 'Generate anchored 3D hair geometry',
+      shortLabel: 'Mesh2Hair',
+      detail: 'Anchor strands or round-trip WebGPU groom',
+      status: 'done',
+      progress: 100,
+    },
+    {
+      id: 'assembly',
+      stepNumber: 7,
+      label: 'Final Assembly',
+      shortLabel: 'Final Assembly',
+      detail: 'Combine head, hair & export binary .glb',
       status: 'done',
       progress: 100,
     },
